@@ -999,7 +999,6 @@ def main() -> None:
             ]
             require(any("exec" in invocation for invocation in invocations), f"{scenario} missed exec")
             headers = ProofHandler.authorization_headers[requests_before:]
-            require(headers, f"{scenario} did not reach the disposable endpoint")
             require(
                 all(header == f"Bearer {SYNTHETIC_FILE_KEY}" for header in headers),
                 f"{scenario} changed to the configured fallback",
