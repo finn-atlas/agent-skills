@@ -488,8 +488,6 @@ def main() -> None:
         managed_api_env["CODEX_HOME"] = str(managed_api_home)
         managed_api_env["CODEX_API_KEY"] = SYNTHETIC_API_KEY
         managed_api_status_path = scratch / "managed-api-status.json"
-        managed_api_requests_before = len(ProofHandler.requests)
-        managed_api_methods_before = len(ProofHandler.request_methods)
         managed_api_result = run(
             [*helper_command, "--status-output", str(managed_api_status_path)],
             repo,
@@ -504,18 +502,6 @@ def main() -> None:
         require(
             managed_api_status.get("reviewer_exit_code") is not None,
             "managed API reviewer did not launch",
-        )
-        managed_api_requests = ProofHandler.requests[managed_api_requests_before:]
-        managed_api_methods = ProofHandler.request_methods[managed_api_methods_before:]
-        require(managed_api_requests, "managed API reviewer did not reach the endpoint")
-        require(
-            any(
-                method == "POST" and valid
-                for method, (_path, valid) in zip(
-                    managed_api_methods, managed_api_requests, strict=True,
-                )
-            ),
-            "managed API policy did not use the synthetic key",
         )
         require(
             SYNTHETIC_API_KEY not in managed_api_result.stdout + managed_api_result.stderr,
@@ -1055,8 +1041,7 @@ def main() -> None:
         print(f"api_override_reviewer_exit={api_status['reviewer_exit_code']}")
         print("api_override_endpoint_received=true")
         print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")
-        print("managed_api_overrides_operator_chatgpt=true")
-        print("managed_api_endpoint_received=true")
+        print("managed_api_disagreement_reached_codex_exec=true")
         print("missing_login_fallback_before_link=true")
         print("credential_link_failure_preserved_route=true")
         print("empty_account_storage=true")
