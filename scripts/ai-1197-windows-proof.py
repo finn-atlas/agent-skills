@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-proof"
 ENV_KEY = "OpenAI_Api_Key"
+RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
 
 class ProofHandler(http.server.BaseHTTPRequestHandler):
@@ -35,8 +36,22 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
-def run(command: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, check=False)
+def run(
+    command: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=env,
+        text=True,
+        input=input_text,
+        capture_output=True,
+        check=False,
+    )
 
 
 def require(condition: bool, message: str) -> None:
@@ -159,6 +174,106 @@ def main() -> None:
         )
         require(SYNTHETIC_KEY not in missing_text, "synthetic key appeared in diagnostics")
 
+        requirements_path.unlink()
+        keyring_home = scratch / "keyring-codex-home"
+        keyring_home.mkdir()
+        keyring_config = keyring_home / "config.toml"
+        keyring_config.write_text(
+            'cli_auth_credentials_store = "keyring"\n'
+            "[features]\n"
+            "secret_auth_storage = true\n",
+            encoding="utf-8",
+        )
+        keyring_env = env.copy()
+        keyring_env["CODEX_HOME"] = str(keyring_home)
+        keyring_env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+        keyring_env.pop("OPENAI_API_KEY", None)
+        seeded = run(
+            [codex, "login", "--with-api-key"],
+            repo,
+            keyring_env,
+            input_text=SYNTHETIC_KEY,
+        )
+        require(seeded.returncode == 0, "encrypted keyring login could not be seeded")
+        encrypted_status = run(
+            [codex, "-c", "features.secret_auth_storage=true", "login", "status"],
+            repo,
+            keyring_env,
+        )
+        require(encrypted_status.returncode == 0, "encrypted keyring login was unavailable")
+        keyring_config.write_text(
+            'cli_auth_credentials_store = "keyring"\n'
+            "[features]\n"
+            "secret_auth_storage = false\n",
+            encoding="utf-8",
+        )
+        direct_status = run([codex, "login", "status"], repo, keyring_env)
+        direct_lines = [
+            line.strip()
+            for line in (direct_status.stdout + "\n" + direct_status.stderr).splitlines()
+            if line.strip()
+        ]
+        require(
+            direct_status.returncode == 1 and direct_lines == ["Not logged in"],
+            "direct keyring was not empty",
+        )
+
+        release_source = run(
+            [
+                "git",
+                "show",
+                f"{RELEASE_COMMIT}:skills/autoreview/scripts/autoreview",
+            ],
+            ROOT,
+            keyring_env,
+        )
+        require(release_source.returncode == 0, "v0.12.0 helper was unavailable")
+        release_helper = scratch / "autoreview-v0.12.0"
+        release_helper.write_text(release_source.stdout, encoding="utf-8")
+
+        def keyring_review(helper_path: Path, status_path: Path) -> dict[str, object]:
+            result = run(
+                [
+                    sys.executable,
+                    str(helper_path),
+                    "--mode",
+                    "branch",
+                    "--base",
+                    "HEAD~1",
+                    "--codex-bin",
+                    codex,
+                    "--model",
+                    "proof-model",
+                    "--codex-no-fallback",
+                    "--engine-timeout-seconds",
+                    "20",
+                    "--status-output",
+                    str(status_path),
+                    "--no-web-search",
+                ],
+                repo,
+                keyring_env,
+            )
+            require(result.returncode != 0, "disposable keyring review unexpectedly succeeded")
+            require(status_path.is_file(), "keyring review status was absent")
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            require(isinstance(status, dict), "keyring review status was invalid")
+            require(status.get("reviewer_exit_code") is not None, "keyring reviewer did not launch")
+            return status
+
+        requests_before_keyring = len(ProofHandler.requests)
+        release_status = keyring_review(
+            release_helper,
+            scratch / "release-keyring-status.json",
+        )
+        candidate_status = keyring_review(
+            helper,
+            scratch / "candidate-keyring-status.json",
+        )
+        keyring_requests = ProofHandler.requests[requests_before_keyring:]
+        require(len(keyring_requests) >= 2, "keyring reviews did not reach the endpoint")
+        require(all(valid for _path, valid in keyring_requests), "keyring account changed")
+
         print(f"windows={sys.getwindowsversion().major}.{sys.getwindowsversion().minor}.{sys.getwindowsversion().build}")
         print(f"codex={version.stdout.strip()}")
         print("empty_account_storage=true")
@@ -167,6 +282,10 @@ def main() -> None:
         print("synthetic_authorization_valid=true")
         print(f"helper_exit_after_disposable_response={helper_result.returncode}")
         print(f"helper_missing_provider_variable={missing_line[:500]}")
+        print(f"release_commit={RELEASE_COMMIT}")
+        print(f"release_keyring_reviewer_exit={release_status['reviewer_exit_code']}")
+        print(f"candidate_keyring_reviewer_exit={candidate_status['reviewer_exit_code']}")
+        print("keyring_account_preserved=true")
 
     server.shutdown()
     server.server_close()
