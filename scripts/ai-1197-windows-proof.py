@@ -254,7 +254,7 @@ def main() -> None:
         def stop_after_preflight(*_args: object, **_kwargs: object) -> list[str]:
             raise StopAfterPreflight
 
-        helper_module["codex_command"] = stop_after_preflight
+        helper_module["run_codex"].__globals__["codex_command"] = stop_after_preflight
         old_argv = sys.argv
         old_environment = os.environ.copy()
         try:
