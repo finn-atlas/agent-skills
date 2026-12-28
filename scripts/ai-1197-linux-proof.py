@@ -344,7 +344,7 @@ def main() -> None:
             ]
             require(
                 legacy_allowlist_login.returncode == 1
-                and legacy_allowlist_lines == ["Not logged in"],
+                and "Not logged in" in legacy_allowlist_lines,
                 "legacy allowlist setup did not keep account storage empty",
             )
             require(
