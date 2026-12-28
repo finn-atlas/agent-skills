@@ -430,9 +430,9 @@ def main() -> None:
             )
             dual_home = scratch / "dual-account-home"
             dual_home.mkdir()
-            # Keep the operator preference unset: v0.12.0 stages an existing
-            # file account in that state, while the candidate preserves the
-            # managed native `auto` selection between keyring and file stores.
+            # Keep the operator preference unset: both v0.12.0 and the
+            # candidate must preserve the existing eligible file account when
+            # managed `auto` is the effective credential-store policy.
             (dual_home / "config.toml").write_text("", encoding="utf-8")
             dual_env = base_env.copy()
             dual_env["CODEX_HOME"] = str(dual_home)
@@ -495,7 +495,6 @@ def main() -> None:
                 "candidate DWORD policy",
             )
             expected_file_header = f"Bearer {SYNTHETIC_FILE_KEY}"
-            expected_keyring_header = f"Bearer {SYNTHETIC_OTHER_KEYRING_KEY}"
             require(dword_release_headers, "release DWORD policy missed the endpoint")
             require(dword_candidate_headers, "candidate DWORD policy missed the endpoint")
             require(
@@ -503,8 +502,8 @@ def main() -> None:
                 "release DWORD policy changed the file account",
             )
             require(
-                all(header == expected_keyring_header for header in dword_candidate_headers),
-                "candidate DWORD policy did not preserve native auto selection",
+                all(header == expected_file_header for header in dword_candidate_headers),
+                "candidate DWORD policy changed the file account",
             )
             require(dual_auth_path.read_bytes() == dual_auth_before, "DWORD policy changed auth.json")
 
@@ -538,8 +537,8 @@ def main() -> None:
                 "release multi-string policy changed the file account",
             )
             require(
-                all(header == expected_keyring_header for header in multi_candidate_headers),
-                "candidate multi-string policy did not preserve native auto selection",
+                all(header == expected_file_header for header in multi_candidate_headers),
+                "candidate multi-string policy changed the file account",
             )
             require(
                 dual_auth_path.read_bytes() == dual_auth_before,
