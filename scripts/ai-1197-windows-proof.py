@@ -200,7 +200,6 @@ def main() -> None:
         force_login_missing = scratch / "force-login-missing"
         rewrite_review_api = scratch / "rewrite-review-api"
         rewrite_openai_api = scratch / "rewrite-openai-api"
-        native_home_override = scratch / "native-home-override"
         exec_auth_trace = scratch / "exec-auth-sha256.jsonl"
         wrapper_script = scratch / "codex-proof-wrapper.py"
         wrapper_script.write_text(
@@ -219,7 +218,6 @@ def main() -> None:
                 f"force_login_missing = Path({json.dumps(str(force_login_missing))})",
                 f"rewrite_review_api = Path({json.dumps(str(rewrite_review_api))})",
                 f"rewrite_openai_api = Path({json.dumps(str(rewrite_openai_api))})",
-                f"native_home_override = Path({json.dumps(str(native_home_override))})",
                 f"exec_auth_trace = Path({json.dumps(str(exec_auth_trace))})",
                 f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
                 f"local_review_api = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
@@ -227,13 +225,9 @@ def main() -> None:
                 f"local_chatgpt_api = {json.dumps('chatgpt_base_url=' + json.dumps(f'http://127.0.0.1:{port}'))}",
                 "with trace.open('a', encoding='utf-8') as output:",
                 "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
-                "environment = os.environ.copy()",
-                "if 'exec' in sys.argv[1:] and native_home_override.exists():",
-                "    environment['CODEX_HOME'] = native_home_override.read_text(encoding='utf-8')",
-                "    native_home_override.unlink()",
                 "if 'exec' in sys.argv[1:]:",
                 "    keyring_exec_marker.write_text('started', encoding='utf-8')",
-                "    auth_path = Path(environment['CODEX_HOME']) / 'auth.json'",
+                "    auth_path = Path(os.environ['CODEX_HOME']) / 'auth.json'",
                 "    auth_sha = hashlib.sha256(auth_path.read_bytes()).hexdigest() if auth_path.is_file() else None",
                 "    with exec_auth_trace.open('a', encoding='utf-8') as output:",
                 "        output.write(json.dumps(auth_sha) + '\\n')",
@@ -245,6 +239,7 @@ def main() -> None:
                 "    time.sleep(1)",
                 "    print('Not logged in', file=sys.stderr)",
                 "    raise SystemExit(1)",
+                "environment = os.environ.copy()",
                 "if sys.argv[-2:] == ['login', 'status']:",
                 "    environment['CODEX_AUTHAPI_BASE_URL'] = authapi",
                 "arguments = list(sys.argv[1:])",
@@ -1757,7 +1752,6 @@ def main() -> None:
             *,
             expect_fallback: bool,
             expected_login_status_count: int = 1,
-            native_codex_home: Path | None = None,
         ) -> subprocess.CompletedProcess[str]:
             if keyring_exec_marker.exists():
                 keyring_exec_marker.unlink()
@@ -1782,16 +1776,11 @@ def main() -> None:
                 str(status_path),
                 "--no-web-search",
             ]
-            if native_codex_home is not None:
-                native_home_override.write_text(
-                    str(native_codex_home), encoding="utf-8",
-                )
             try:
                 result = run_with_runtime_link_denied(
                     command, excluded_api_env, create_home=True,
                 )
             finally:
-                native_home_override.unlink(missing_ok=True)
                 ProofHandler.exec_marker = None
             require(result.returncode != 0, f"disposable {scenario} unexpectedly succeeded")
             invocations = [
@@ -1895,14 +1884,6 @@ def main() -> None:
             len(ProofHandler.requests) == managed_auto_status_requests,
             "managed-auto native status made an HTTP request",
         )
-        managed_auto_native_home = scratch / "managed-auto-native-codex-home"
-        managed_auto_native_home.mkdir()
-        (managed_auto_native_home / "auth.json").write_bytes(excluded_auth_before)
-        (managed_auto_native_home / "config.toml").write_text(
-            'cli_auth_credentials_store = "auto"\n'
-            'forced_login_method = "chatgpt"\n',
-            encoding="utf-8",
-        )
         rewrite_review_api.write_text("enabled", encoding="utf-8")
         try:
             policy_excluded_fallback_review(
@@ -1917,7 +1898,6 @@ def main() -> None:
                 "candidate managed-auto excluded API fallback",
                 expect_fallback=True,
                 expected_login_status_count=0,
-                native_codex_home=managed_auto_native_home,
             )
         finally:
             rewrite_review_api.unlink(missing_ok=True)
