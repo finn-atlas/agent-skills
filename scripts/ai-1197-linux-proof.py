@@ -457,6 +457,18 @@ def main() -> None:
                 )
                 headers = ProofHandler.authorization_headers[headers_before:]
                 if expect_file_account:
+                    if not headers:
+                        diagnostic = result.stdout + result.stderr
+                        for secret in (SYNTHETIC_FILE_KEY, SYNTHETIC_FALLBACK_KEY):
+                            diagnostic = diagnostic.replace(secret, "<credential>")
+                        print(
+                            "symlink_no_endpoint_diagnostic="
+                            + diagnostic[-4000:].replace(str(scratch), "<scratch>")
+                        )
+                        print(
+                            "symlink_no_endpoint_exec_args="
+                            + json.dumps(exec_invocations).replace(str(scratch), "<scratch>")
+                        )
                     require(headers, "native file account did not reach the endpoint")
                     require(
                         all(header == f"Bearer {SYNTHETIC_FILE_KEY}" for header in headers),
