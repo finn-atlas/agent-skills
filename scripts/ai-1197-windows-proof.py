@@ -1090,6 +1090,18 @@ def main() -> None:
             f"@echo off\r\necho {SYNTHETIC_FALLBACK_KEY}\r\n",
             encoding="utf-8",
         )
+        require(
+            os.access(fallback_token_command, os.X_OK),
+            "fallback token command was not executable",
+        )
+        fallback_token_result = run(
+            [str(fallback_token_command)], repo, signed_out_env,
+        )
+        require(
+            fallback_token_result.returncode == 0
+            and fallback_token_result.stdout.strip() == SYNTHETIC_FALLBACK_KEY,
+            "fallback token command did not return its token",
+        )
         (excluded_api_home / "config.toml").write_text(
             "\n".join((
                 'model_provider = "review_api"',
@@ -1127,6 +1139,27 @@ def main() -> None:
         excluded_auth_path = excluded_api_home / "auth.json"
         require(excluded_auth_path.is_file(), "excluded file API login was absent")
         excluded_auth_before = excluded_auth_path.read_bytes()
+        release_module = runpy.run_path(str(release_helper))
+        saved_environment = os.environ.copy()
+        try:
+            os.environ.clear()
+            os.environ.update(excluded_api_env)
+            for module, label in (
+                (release_module, "v0.12.0"),
+                (helper_module, "candidate"),
+            ):
+                try:
+                    fallback = module["load_codex_auth_fallback_route"](
+                        repo, [], command_auth=False,
+                    )
+                except SystemExit as exc:
+                    raise RuntimeError(
+                        f"{label} fallback validation failed: {exc}"
+                    ) from None
+                require(fallback is not None, f"{label} fallback was unavailable")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_environment)
         status_requests_before = len(ProofHandler.requests)
         excluded_native_status = run(
             [codex, "login", "status"], repo, excluded_api_env,
@@ -1147,6 +1180,22 @@ def main() -> None:
             len(ProofHandler.requests) == status_requests_before,
             "native policy status made an HTTP request",
         )
+        excluded_wrapper_status = run(
+            [str(wrapper), "login", "status"], repo, excluded_api_env,
+        )
+        excluded_wrapper_lines = [
+            line.strip()
+            for line in (
+                excluded_wrapper_status.stdout + "\n" + excluded_wrapper_status.stderr
+            ).splitlines()
+            if line.strip()
+        ]
+        require(
+            excluded_wrapper_status.returncode == 1
+            and excluded_wrapper_lines == ["Not logged in"],
+            "wrapped native policy did not exclude the file API login",
+        )
+        print("policy_excluded_native_status=true", flush=True)
 
         def policy_excluded_fallback_review(
             helper_path: Path,
@@ -1225,11 +1274,13 @@ def main() -> None:
             scratch / "release-excluded-api-fallback-status.json",
             "v0.12.0 excluded API fallback",
         )
+        print("policy_excluded_release_fallback=true", flush=True)
         policy_excluded_fallback_review(
             helper,
             scratch / "candidate-excluded-api-fallback-status.json",
             "candidate excluded API fallback",
         )
+        print("policy_excluded_candidate_fallback=true", flush=True)
         require(
             excluded_auth_path.read_bytes() == excluded_auth_before,
             "excluded file API login changed",
