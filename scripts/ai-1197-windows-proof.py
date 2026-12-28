@@ -1142,6 +1142,8 @@ def main() -> None:
                 codex,
                 "-c",
                 'cli_auth_credentials_store="file"',
+                "-c",
+                'forced_login_method="api"',
                 "login",
                 "--with-api-key",
             ],
