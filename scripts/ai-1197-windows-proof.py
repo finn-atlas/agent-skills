@@ -1154,9 +1154,9 @@ def main() -> None:
         try:
             os.environ.clear()
             os.environ.update(excluded_api_env)
-            for module, label in (
-                (release_module, "v0.12.0"),
-                (helper_module, "candidate"),
+            for module, label, route_required in (
+                (release_module, "v0.12.0", False),
+                (helper_module, "candidate", True),
             ):
                 try:
                     fallback = module["load_codex_auth_fallback_route"](
@@ -1166,8 +1166,12 @@ def main() -> None:
                     raise RuntimeError(
                         f"{label} fallback validation failed: {exc}"
                     ) from None
-                require(fallback is not None, f"{label} fallback was unavailable")
-                print(f"policy_excluded_{label}_route=true", flush=True)
+                if route_required:
+                    require(fallback is not None, f"{label} fallback was unavailable")
+                print(
+                    f"policy_excluded_{label}_route={str(fallback is not None).lower()}",
+                    flush=True,
+                )
         finally:
             os.environ.clear()
             os.environ.update(saved_environment)
