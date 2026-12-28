@@ -645,7 +645,7 @@ def main() -> None:
             return [sys.executable, "-c", script]
 
         requirements_path.write_text(
-            'allowed_login_methods = ["api"]\n', encoding="utf-8",
+            'allowed_login_methods = ["chatgpt"]\n', encoding="utf-8",
         )
         try:
             os.environ.clear()
