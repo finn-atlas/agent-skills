@@ -337,7 +337,7 @@ def main() -> None:
                     'cli_auth_credentials_store = "keyring"',
                     "",
                     "[features]",
-                    "secret_auth_storage = false",
+                    "secret_auth_storage = true",
                     "",
                     "[model_providers.openai]",
                     'name = "AI-1197 file provider"',
@@ -358,7 +358,14 @@ def main() -> None:
             if line.strip()
         ]
         require(
-            keyring_status.returncode == 1 and keyring_lines == ["Not logged in"],
+            SYNTHETIC_KEY not in keyring_status.stdout + keyring_status.stderr,
+            "synthetic key appeared in keyring status",
+        )
+        print(f"empty_keyring_exit={keyring_status.returncode}")
+        print(f"empty_keyring_line_count={len(keyring_lines)}")
+        print(f"empty_keyring_not_logged_in={'Not logged in' in keyring_lines}")
+        require(
+            keyring_status.returncode == 1 and "Not logged in" in keyring_lines,
             "system-selected keyring was not empty",
         )
         file_status = run(

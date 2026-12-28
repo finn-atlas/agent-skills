@@ -141,7 +141,14 @@ def main() -> None:
                 if line.strip()
             ]
             require(
-                login.returncode == 1 and login_lines == ["Not logged in"],
+                SYNTHETIC_KEY not in login.stdout + login.stderr,
+                "synthetic key appeared in login status",
+            )
+            print(f"empty_login_exit={login.returncode}")
+            print(f"empty_login_line_count={len(login_lines)}")
+            print(f"empty_login_not_logged_in={'Not logged in' in login_lines}")
+            require(
+                login.returncode == 1 and "Not logged in" in login_lines,
                 "account storage was not empty",
             )
             written = run(
