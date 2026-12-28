@@ -737,9 +737,17 @@ def main() -> None:
             )
             workspace_home = scratch / "workspace-conflict-codex-home"
             workspace_home.mkdir()
+            workspace_target_home = scratch / "workspace-conflict-target-home"
+            workspace_target_home.mkdir()
+            workspace_target_auth = workspace_target_home / "auth.json"
+            workspace_target_auth.write_bytes(auth_before)
+            workspace_auth_before = workspace_target_auth.read_bytes()
             workspace_auth = workspace_home / "auth.json"
-            workspace_auth.write_bytes(auth_before)
-            workspace_auth_before = workspace_auth.read_bytes()
+            workspace_auth.symlink_to(workspace_target_auth)
+            require(
+                workspace_auth.is_symlink(),
+                "workspace-conflict auth symlink was unavailable",
+            )
             (workspace_home / "config.toml").write_text(
                 fallback_config.replace(
                     'forced_login_method = "chatgpt"',
@@ -771,19 +779,28 @@ def main() -> None:
             finally:
                 rewrite_review_api.unlink(missing_ok=True)
             require(
-                workspace_auth.read_bytes() == workspace_auth_before,
+                workspace_auth.is_symlink()
+                and workspace_target_auth.read_bytes() == workspace_auth_before,
                 "workspace-conflict auth bytes changed",
             )
             non_utf8_home = scratch / "non-utf8-codex-home"
             non_utf8_home.mkdir()
-            non_utf8_auth = non_utf8_home / "auth.json"
-            non_utf8_auth.write_bytes(
+            non_utf8_target_home = scratch / "non-utf8-target-home"
+            non_utf8_target_home.mkdir()
+            non_utf8_target_auth = non_utf8_target_home / "auth.json"
+            non_utf8_target_auth.write_bytes(
                 json.dumps({
                     "auth_mode": "apikey",
                     "OPENAI_API_KEY": SYNTHETIC_KEY,
                 }).encode("utf-16")
             )
-            non_utf8_auth_before = non_utf8_auth.read_bytes()
+            non_utf8_auth_before = non_utf8_target_auth.read_bytes()
+            non_utf8_auth = non_utf8_home / "auth.json"
+            non_utf8_auth.symlink_to(non_utf8_target_auth)
+            require(
+                non_utf8_auth.is_symlink(),
+                "non-UTF-8 auth symlink was unavailable",
+            )
             (non_utf8_home / "config.toml").write_text(
                 fallback_config,
                 encoding="utf-8",
@@ -810,7 +827,8 @@ def main() -> None:
             finally:
                 rewrite_review_api.unlink(missing_ok=True)
             require(
-                non_utf8_auth.read_bytes() == non_utf8_auth_before,
+                non_utf8_auth.is_symlink()
+                and non_utf8_target_auth.read_bytes() == non_utf8_auth_before,
                 "non-UTF-8 auth bytes changed",
             )
             symlink_target_home = scratch / "symlink-target-codex-home"
