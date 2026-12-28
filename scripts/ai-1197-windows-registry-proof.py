@@ -431,8 +431,8 @@ def main() -> None:
             dual_home = scratch / "dual-account-home"
             dual_home.mkdir()
             # Keep the operator preference unset: v0.12.0 stages an existing
-            # file account in that state, while the managed requirements below
-            # make the native reviewer's effective store `auto`.
+            # file account in that state, while the candidate preserves the
+            # managed native `auto` selection between keyring and file stores.
             (dual_home / "config.toml").write_text("", encoding="utf-8")
             dual_env = base_env.copy()
             dual_env["CODEX_HOME"] = str(dual_home)
@@ -495,6 +495,7 @@ def main() -> None:
                 "candidate DWORD policy",
             )
             expected_file_header = f"Bearer {SYNTHETIC_FILE_KEY}"
+            expected_keyring_header = f"Bearer {SYNTHETIC_OTHER_KEYRING_KEY}"
             require(dword_release_headers, "release DWORD policy missed the endpoint")
             require(dword_candidate_headers, "candidate DWORD policy missed the endpoint")
             require(
@@ -502,8 +503,8 @@ def main() -> None:
                 "release DWORD policy changed the file account",
             )
             require(
-                all(header == expected_file_header for header in dword_candidate_headers),
-                "candidate DWORD policy changed the file account",
+                all(header == expected_keyring_header for header in dword_candidate_headers),
+                "candidate DWORD policy did not preserve native auto selection",
             )
             require(dual_auth_path.read_bytes() == dual_auth_before, "DWORD policy changed auth.json")
 
@@ -537,8 +538,8 @@ def main() -> None:
                 "release multi-string policy changed the file account",
             )
             require(
-                all(header == expected_file_header for header in multi_candidate_headers),
-                "candidate multi-string policy changed the file account",
+                all(header == expected_keyring_header for header in multi_candidate_headers),
+                "candidate multi-string policy did not preserve native auto selection",
             )
             require(
                 dual_auth_path.read_bytes() == dual_auth_before,
@@ -607,9 +608,11 @@ def main() -> None:
             print("registry_provider_requests_before_exec=0")
             print("registry_provider_endpoint_received=true")
             print("registry_dword_default_requirements=true")
-            print("registry_dword_file_account_preserved=true")
+            print("registry_dword_release_file_account=true")
+            print("registry_dword_candidate_native_auto_keyring=true")
             print("registry_multi_string_requirements=true")
-            print("registry_multi_string_file_account_preserved=true")
+            print("registry_multi_string_release_file_account=true")
+            print("registry_multi_string_candidate_native_auto_keyring=true")
             print("registry_dual_account_auth_bytes_unchanged=true")
             print("registry_dual_account_keyring_preserved=true")
     finally:
