@@ -1203,6 +1203,8 @@ def main() -> None:
             helper_path: Path,
             status_path: Path,
             scenario: str,
+            *,
+            expect_fallback: bool,
         ) -> subprocess.CompletedProcess[str]:
             if keyring_exec_marker.exists():
                 keyring_exec_marker.unlink()
@@ -1234,6 +1236,29 @@ def main() -> None:
             finally:
                 ProofHandler.exec_marker = None
             require(result.returncode != 0, f"disposable {scenario} unexpectedly succeeded")
+            invocations = [
+                json.loads(line)
+                for line in invocation_trace.read_text(encoding="utf-8").splitlines()[trace_before:]
+            ]
+            require(
+                sum(invocation[-2:] == ["login", "status"] for invocation in invocations) == 1,
+                f"{scenario} changed the bounded login probe",
+            )
+            diagnostic = result.stdout + result.stderr
+            if not expect_fallback:
+                require(
+                    "unable to isolate Codex file authentication" in diagnostic,
+                    f"{scenario} did not reproduce the released link failure",
+                )
+                require(
+                    not any("exec" in invocation for invocation in invocations),
+                    f"{scenario} unexpectedly reached codex exec",
+                )
+                require(
+                    len(ProofHandler.requests) == requests_before,
+                    f"{scenario} made an HTTP request before the link failure",
+                )
+                return result
             require(status_path.is_file(), f"{scenario} status was absent")
             status = json.loads(status_path.read_text(encoding="utf-8"))
             require(isinstance(status, dict), f"{scenario} status was invalid")
@@ -1242,14 +1267,6 @@ def main() -> None:
                 "unable to isolate Codex file authentication"
                 not in result.stdout + result.stderr,
                 f"{scenario} attempted the denied credential link",
-            )
-            invocations = [
-                json.loads(line)
-                for line in invocation_trace.read_text(encoding="utf-8").splitlines()[trace_before:]
-            ]
-            require(
-                sum(invocation[-2:] == ["login", "status"] for invocation in invocations) == 1,
-                f"{scenario} changed the bounded login probe",
             )
             require(
                 any("exec" in invocation for invocation in invocations),
@@ -1265,7 +1282,6 @@ def main() -> None:
                 all(header == f"Bearer {SYNTHETIC_FALLBACK_KEY}" for header in headers),
                 f"{scenario} changed the fallback credential",
             )
-            diagnostic = result.stdout + result.stderr
             require(
                 SYNTHETIC_FILE_KEY not in diagnostic
                 and SYNTHETIC_FALLBACK_KEY not in diagnostic,
@@ -1277,12 +1293,14 @@ def main() -> None:
             release_helper,
             scratch / "release-excluded-api-fallback-status.json",
             "v0.12.0 excluded API fallback",
+            expect_fallback=False,
         )
-        print("policy_excluded_release_fallback=true", flush=True)
+        print("policy_excluded_release_link_failure=true", flush=True)
         policy_excluded_fallback_review(
             helper,
             scratch / "candidate-excluded-api-fallback-status.json",
             "candidate excluded API fallback",
+            expect_fallback=True,
         )
         print("policy_excluded_candidate_fallback=true", flush=True)
         require(
@@ -1392,7 +1410,7 @@ def main() -> None:
         print("managed_auto_keyring_record_preserved=true")
         print("policy_excluded_file_api_login=true")
         print("policy_excluded_fallback_preflight_http_requests=0")
-        print("policy_excluded_fallback_release_endpoint_received=true")
+        print("policy_excluded_fallback_release_link_failure=true")
         print("policy_excluded_fallback_candidate_endpoint_received=true")
         print("policy_excluded_fallback_auth_bytes_unchanged=true")
         print("policy_excluded_fallback_windows_link_denied=true")
