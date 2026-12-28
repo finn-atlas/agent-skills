@@ -534,6 +534,7 @@ def main() -> None:
             "\n".join((
                 'model_provider = "review_api"',
                 'cli_auth_credentials_store = "file"',
+                'forced_login_method = "chatgpt"',
                 "",
                 "[model_providers.review_api]",
                 'name = "AI-1197 configured fallback"',
@@ -1126,9 +1127,6 @@ def main() -> None:
         excluded_auth_path = excluded_api_home / "auth.json"
         require(excluded_auth_path.is_file(), "excluded file API login was absent")
         excluded_auth_before = excluded_auth_path.read_bytes()
-        requirements_path.write_text(
-            'forced_login_method = "chatgpt"\n', encoding="utf-8",
-        )
         status_requests_before = len(ProofHandler.requests)
         excluded_native_status = run(
             [codex, "login", "status"], repo, excluded_api_env,
@@ -1236,8 +1234,6 @@ def main() -> None:
             excluded_auth_path.read_bytes() == excluded_auth_before,
             "excluded file API login changed",
         )
-        requirements_path.unlink()
-
         system_config_path.write_text(
             "\n".join(
                 [
