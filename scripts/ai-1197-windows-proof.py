@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-proof"
 SYNTHETIC_FILE_KEY = "synthetic-ai-1197-file-proof"
 SYNTHETIC_PAT = "synthetic-ai-1197-pat-proof"
+SYNTHETIC_API_KEY = "synthetic-ai-1197-api-proof"
 ENV_KEY = "OpenAI_Api_Key"
 RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
@@ -37,6 +38,7 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
             authorization in {
                 f"Bearer {SYNTHETIC_KEY}",
                 f"Bearer {SYNTHETIC_FILE_KEY}",
+                f"Bearer {SYNTHETIC_API_KEY}",
             },
         ))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
@@ -111,7 +113,9 @@ def main() -> None:
     port = server.server_address[1]
 
     requirements_path = Path(os.environ["ProgramData"]) / "OpenAI" / "Codex" / "requirements.toml"
+    system_config_path = requirements_path.with_name("config.toml")
     require(not requirements_path.exists(), "hosted runner already has managed requirements")
+    require(not system_config_path.exists(), "hosted runner already has system Codex config")
     requirements_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="ai-1197-proof-") as scratch_text:
@@ -276,6 +280,187 @@ def main() -> None:
         )
         require(tree_snapshot(pat_home) == pat_before, "PAT account or cache changed")
 
+        system_config_path.write_text(
+            'cli_auth_credentials_store = "keyring"\n'
+            "[features]\n"
+            "secret_auth_storage = false\n",
+            encoding="utf-8",
+        )
+        system_keyring_home = scratch / "system-keyring-codex-home"
+        system_keyring_home.mkdir()
+        system_keyring_env = signed_out_env.copy()
+        system_keyring_env["CODEX_HOME"] = str(system_keyring_home)
+        system_keyring_env["CODEX_AUTHAPI_BASE_URL"] = f"http://127.0.0.1:{port}"
+        seeded_system_keyring = run(
+            [codex, "login", "--with-api-key"],
+            repo,
+            system_keyring_env,
+            input_text=SYNTHETIC_PAT,
+        )
+        require(seeded_system_keyring.returncode == 0, "system keyring could not be seeded")
+        require(
+            not (system_keyring_home / "auth.json").exists(),
+            "system keyring proof created a file account",
+        )
+        system_keyring_status = run(
+            [codex, "login", "status"], repo, system_keyring_env,
+        )
+        require(system_keyring_status.returncode == 0, "system keyring account was unavailable")
+        system_keyring_requests_before = len(ProofHandler.requests)
+        system_keyring_methods_before = len(ProofHandler.request_methods)
+        system_keyring_invocations_before = len([
+            line for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ])
+        old_argv = sys.argv
+        old_environment = os.environ.copy()
+        try:
+            os.environ.clear()
+            os.environ.update(system_keyring_env)
+            sys.argv = [
+                str(helper), "--mode", "branch", "--base", "HEAD~1",
+                "--codex-bin", str(wrapper), "--model", "proof-model",
+                "--codex-no-fallback", "--engine-timeout-seconds", "20",
+                "--no-web-search",
+            ]
+            reviewer = helper_module["reviewer_args"](helper_module["parse_args"]())[0]
+            try:
+                helper_module["run_codex"](reviewer, repo, "system keyring proof")
+            except StopAfterPreflight:
+                pass
+            else:
+                raise RuntimeError("system keyring proof did not reach the reviewer boundary")
+        finally:
+            sys.argv = old_argv
+            os.environ.clear()
+            os.environ.update(old_environment)
+        require(
+            len(ProofHandler.requests) == system_keyring_requests_before,
+            "system keyring preflight made a credential-bearing request",
+        )
+        require(
+            len(ProofHandler.request_methods) == system_keyring_methods_before,
+            "system keyring preflight made an HTTP request",
+        )
+        system_keyring_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ][system_keyring_invocations_before:]
+        require(
+            not any(
+                invocation[-2:] == ["login", "status"]
+                for invocation in system_keyring_invocations
+            ),
+            "system keyring preflight invoked native login status",
+        )
+        logged_out = run([codex, "logout"], repo, system_keyring_env)
+        require(logged_out.returncode == 0, "system keyring cleanup failed")
+        system_config_path.unlink()
+
+        system_config_path.write_text(
+            'forced_login_method = "chatgpt"\n'
+            f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
+            encoding="utf-8",
+        )
+        api_home = scratch / "api-codex-home"
+        api_home.mkdir()
+        (api_home / "config.toml").write_text(
+            'cli_auth_credentials_store = "file"\n'
+            'forced_login_method = "api"\n',
+            encoding="utf-8",
+        )
+        api_env = signed_out_env.copy()
+        api_env["CODEX_HOME"] = str(api_home)
+        api_env["CODEX_API_KEY"] = SYNTHETIC_API_KEY
+        api_status_path = scratch / "api-override-status.json"
+        api_requests_before = len(ProofHandler.requests)
+        api_result = run(
+            [*helper_command, "--status-output", str(api_status_path)],
+            repo,
+            api_env,
+        )
+        require(api_result.returncode != 0, "disposable API override review unexpectedly succeeded")
+        require(api_status_path.is_file(), "API override review status was absent")
+        api_status = json.loads(api_status_path.read_text(encoding="utf-8"))
+        require(api_status.get("reviewer_exit_code") is not None, "API override reviewer did not launch")
+        api_requests = ProofHandler.requests[api_requests_before:]
+        require(api_requests, "API override reviewer did not reach the endpoint")
+        require(all(valid for _path, valid in api_requests), "API override changed the synthetic key")
+        require(
+            SYNTHETIC_API_KEY not in api_result.stdout + api_result.stderr,
+            "synthetic API key appeared in diagnostics",
+        )
+        system_config_path.unlink()
+
+        link_home = scratch / "link-codex-home"
+        link_home.mkdir()
+        (link_home / "auth.json").write_text(
+            '{"auth_mode":"chatgpt"}', encoding="utf-8",
+        )
+        (link_home / "config.toml").write_text(
+            "\n".join((
+                'model_provider = "review_api"',
+                'cli_auth_credentials_store = "file"',
+                "",
+                "[model_providers.review_api]",
+                'name = "AI-1197 configured fallback"',
+                'base_url = "https://api.openai.com/v1"',
+                'wire_api = "responses"',
+                "requires_openai_auth = false",
+                "",
+                "[model_providers.review_api.auth]",
+                f"command = {json.dumps(sys.executable)}",
+                "",
+            )),
+            encoding="utf-8",
+        )
+        link_env = signed_out_env.copy()
+        link_env["CODEX_HOME"] = str(link_home)
+        old_argv = sys.argv
+        old_environment = os.environ.copy()
+        original_prepare = helper_module["prepare_codex_runtime_auth"]
+        reviewer_started = False
+
+        def deny_runtime_link(repo_path: Path, runtime_home: Path) -> bool:
+            runtime_home.mkdir(parents=True, exist_ok=True)
+            (runtime_home / "auth.json").write_text("occupied", encoding="utf-8")
+            return original_prepare(repo_path, runtime_home)
+
+        def record_reviewer_start(*_args: object, **_kwargs: object) -> list[str]:
+            nonlocal reviewer_started
+            reviewer_started = True
+            raise RuntimeError("reviewer started after link failure")
+
+        try:
+            os.environ.clear()
+            os.environ.update(link_env)
+            fallback = helper_module["load_codex_auth_fallback_route"](
+                repo, [], command_auth=False,
+            )
+            require(fallback is not None, "configured link-failure fallback was unavailable")
+            helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = deny_runtime_link
+            helper_module["run_codex"].__globals__["codex_command"] = record_reviewer_start
+            sys.argv = [
+                str(helper), "--mode", "branch", "--base", "HEAD~1",
+                "--codex-bin", codex, "--model", "proof-model",
+                "--engine-timeout-seconds", "20", "--no-web-search",
+            ]
+            reviewer = helper_module["reviewer_args"](helper_module["parse_args"]())[0]
+            try:
+                helper_module["run_codex"](reviewer, repo, "link failure proof")
+            except SystemExit as exc:
+                require(
+                    "unable to isolate Codex file authentication" in str(exc),
+                    "credential-link failure changed",
+                )
+            else:
+                raise RuntimeError("credential-link failure did not stop review")
+        finally:
+            helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = original_prepare
+            sys.argv = old_argv
+            os.environ.clear()
+            os.environ.update(old_environment)
+        require(not reviewer_started, "credential-link failure changed the selected route")
+
         requirements_path.write_text(
             "\n".join(
                 [
@@ -325,8 +510,6 @@ def main() -> None:
         require(SYNTHETIC_KEY not in missing_text, "synthetic key appeared in diagnostics")
 
         requirements_path.unlink()
-        system_config_path = Path(os.environ["ProgramData"]) / "OpenAI" / "Codex" / "config.toml"
-        require(not system_config_path.exists(), "hosted runner already has system Codex config")
         system_config_path.write_text(
             "\n".join(
                 [
@@ -663,6 +846,12 @@ def main() -> None:
         print("pat_preflight_http_requests=0")
         print("pat_login_status_invocations=0")
         print("pat_account_and_cache_unchanged=true")
+        print("system_keyring_auth_file_absent=true")
+        print("system_keyring_preflight_http_requests=0")
+        print("system_keyring_login_status_invocations=0")
+        print(f"api_override_reviewer_exit={api_status['reviewer_exit_code']}")
+        print("api_override_endpoint_received=true")
+        print("credential_link_failure_preserved_route=true")
         print("empty_account_storage=true")
         print("managed_mixed_case_env_key=true")
         print("shipped_helper_endpoint_received=true")
