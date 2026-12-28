@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import http.server
+import base64
+import hashlib
 import json
 import os
 import runpy
@@ -110,6 +112,15 @@ def tree_snapshot(root: Path) -> tuple[list[str], dict[str, bytes]]:
     return paths, files
 
 
+def synthetic_jwt(payload: dict[str, object]) -> str:
+    def encoded(value: dict[str, object]) -> str:
+        return base64.urlsafe_b64encode(
+            json.dumps(value, separators=(",", ":")).encode("utf-8")
+        ).rstrip(b"=").decode("ascii")
+
+    return ".".join((encoded({"alg": "none", "typ": "JWT"}), encoded(payload), "c2ln"))
+
+
 def main() -> None:
     require(os.name == "nt", "native Windows is required")
     codex = shutil.which("codex")
@@ -170,16 +181,31 @@ def main() -> None:
             "20",
             "--no-web-search",
         ]
+        release_source = run(
+            [
+                "git",
+                "show",
+                f"{RELEASE_COMMIT}:skills/autoreview/scripts/autoreview",
+            ],
+            ROOT,
+            env,
+        )
+        require(release_source.returncode == 0, "v0.12.0 helper was unavailable")
+        release_helper = scratch / "autoreview-v0.12.0"
+        release_helper.write_text(release_source.stdout, encoding="utf-8")
 
         invocation_trace = scratch / "signed-out-invocations.jsonl"
         keyring_exec_marker = scratch / "system-keyring-exec-started"
         force_login_success = scratch / "force-login-success"
         force_login_missing = scratch / "force-login-missing"
         rewrite_review_api = scratch / "rewrite-review-api"
+        rewrite_openai_api = scratch / "rewrite-openai-api"
+        exec_auth_trace = scratch / "exec-auth-sha256.jsonl"
         wrapper_script = scratch / "codex-proof-wrapper.py"
         wrapper_script.write_text(
             "\n".join((
                 "import json",
+                "import hashlib",
                 "import os",
                 "from pathlib import Path",
                 "import subprocess",
@@ -191,12 +217,20 @@ def main() -> None:
                 f"force_login_success = Path({json.dumps(str(force_login_success))})",
                 f"force_login_missing = Path({json.dumps(str(force_login_missing))})",
                 f"rewrite_review_api = Path({json.dumps(str(rewrite_review_api))})",
+                f"rewrite_openai_api = Path({json.dumps(str(rewrite_openai_api))})",
+                f"exec_auth_trace = Path({json.dumps(str(exec_auth_trace))})",
                 f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
                 f"local_review_api = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
+                f"local_openai_api = {json.dumps('openai_base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
+                f"local_chatgpt_api = {json.dumps('chatgpt_base_url=' + json.dumps(f'http://127.0.0.1:{port}'))}",
                 "with trace.open('a', encoding='utf-8') as output:",
                 "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
                 "if 'exec' in sys.argv[1:]:",
                 "    keyring_exec_marker.write_text('started', encoding='utf-8')",
+                "    auth_path = Path(os.environ['CODEX_HOME']) / 'auth.json'",
+                "    auth_sha = hashlib.sha256(auth_path.read_bytes()).hexdigest() if auth_path.is_file() else None",
+                "    with exec_auth_trace.open('a', encoding='utf-8') as output:",
+                "        output.write(json.dumps(auth_sha) + '\\n')",
                 "if sys.argv[-2:] == ['login', 'status'] and force_login_success.exists():",
                 "    time.sleep(1)",
                 "    print('Logged in using ChatGPT')",
@@ -212,6 +246,8 @@ def main() -> None:
                 "if rewrite_review_api.exists() and 'exec' in arguments:",
                 "    arguments = [local_review_api if argument.startswith('model_providers.review_api.base_url=') else argument for argument in arguments]",
                 "    arguments[:0] = ['-c', 'model_providers.review_api.request_max_retries=0', '-c', 'model_providers.review_api.stream_max_retries=0']",
+                "if rewrite_openai_api.exists() and 'exec' in arguments:",
+                "    arguments[:0] = ['-c', local_openai_api, '-c', local_chatgpt_api, '-c', 'model_providers.openai.request_max_retries=0', '-c', 'model_providers.openai.stream_max_retries=0']",
                 "result = subprocess.run([codex, *arguments], stdin=sys.stdin.buffer, "
                 "stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, env=environment, check=False)",
                 "raise SystemExit(result.returncode)",
@@ -223,6 +259,23 @@ def main() -> None:
         wrapper.write_text(
             f'@echo off\r\n"{sys.executable}" "{wrapper_script}" %*\r\n',
             encoding="utf-8",
+        )
+        fallback_token_command = scratch / "fallback-token.cmd"
+        fallback_token_command.write_text(
+            f"@echo off\r\necho {SYNTHETIC_FALLBACK_KEY}\r\n",
+            encoding="utf-8",
+        )
+        require(
+            os.access(fallback_token_command, os.X_OK),
+            "fallback token command was not executable",
+        )
+        fallback_token_result = run(
+            [str(fallback_token_command)], repo, env,
+        )
+        require(
+            fallback_token_result.returncode == 0
+            and fallback_token_result.stdout.strip() == SYNTHETIC_FALLBACK_KEY,
+            "fallback token command did not return its token",
         )
         signed_out_env = env.copy()
         signed_out_env.pop("OPENAI_API_KEY", None)
@@ -607,6 +660,144 @@ def main() -> None:
             "trusted project keyring cleanup failed",
         )
 
+        (project_config_dir / "config.toml").write_text(
+            'forced_login_method = "api"\n', encoding="utf-8",
+        )
+        project_chatgpt_home = scratch / "project-chatgpt-codex-home"
+        project_chatgpt_home.mkdir()
+        project_chatgpt_auth = {
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "id_token": synthetic_jwt({
+                    "exp": 4_102_444_800,
+                    "https://api.openai.com/auth": {
+                        "chatgpt_plan_type": "pro",
+                        "chatgpt_user_id": "synthetic-user",
+                        "chatgpt_account_id": "synthetic-account",
+                    },
+                }),
+                "access_token": synthetic_jwt({"exp": 4_102_444_800}),
+                "refresh_token": "synthetic-refresh-token",
+                "account_id": "synthetic-account",
+            },
+            "last_refresh": "2099-12-31T00:00:00Z",
+        }
+        project_chatgpt_auth_path = project_chatgpt_home / "auth.json"
+        project_chatgpt_auth_path.write_text(
+            json.dumps(project_chatgpt_auth, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        project_chatgpt_auth_before = project_chatgpt_auth_path.read_bytes()
+        (project_chatgpt_home / "config.toml").write_text(
+            'cli_auth_credentials_store = "file"\n'
+            'project_root_markers = [".ai1197-root"]\n'
+            f'[projects.{json.dumps(str(project_root.resolve()))}]\n'
+            'trust_level = "trusted"\n',
+            encoding="utf-8",
+        )
+        project_chatgpt_env = signed_out_env.copy()
+        project_chatgpt_env.update({
+            "CODEX_HOME": str(project_chatgpt_home),
+            "TEMP": str(project_root),
+            "TMP": str(project_root),
+            "TMPDIR": str(project_root),
+        })
+        direct_project_chatgpt = run(
+            [codex, "login", "status"], project_repo, project_chatgpt_env,
+        )
+        direct_project_lines = [
+            line.strip()
+            for line in (
+                direct_project_chatgpt.stdout + "\n" + direct_project_chatgpt.stderr
+            ).splitlines()
+            if line.strip()
+        ]
+        require(
+            direct_project_chatgpt.returncode == 1
+            and direct_project_lines == ["Not logged in"],
+            "trusted project did not apply its API-only login setting",
+        )
+
+        def project_chatgpt_review(
+            helper_path: Path,
+            status_path: Path,
+            scenario: str,
+        ) -> str:
+            trace_before = len(invocation_trace.read_text(encoding="utf-8").splitlines())
+            auth_trace_before = len(
+                exec_auth_trace.read_text(encoding="utf-8").splitlines()
+            ) if exec_auth_trace.exists() else 0
+            result = run(
+                [
+                    sys.executable,
+                    str(helper_path),
+                    "--mode",
+                    "branch",
+                    "--base",
+                    "HEAD~1",
+                    "--codex-bin",
+                    str(wrapper),
+                    "--model",
+                    "gpt-5.3-codex",
+                    "--codex-no-fallback",
+                    "--engine-timeout-seconds",
+                    "20",
+                    "--status-output",
+                    str(status_path),
+                    "--no-web-search",
+                ],
+                project_repo,
+                project_chatgpt_env,
+            )
+            require(result.returncode != 0, f"disposable {scenario} unexpectedly succeeded")
+            require(status_path.is_file(), f"{scenario} status was absent")
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            require(
+                status.get("reviewer_exit_code") is not None,
+                f"{scenario} did not start codex exec",
+            )
+            invocations = [
+                json.loads(line)
+                for line in invocation_trace.read_text(encoding="utf-8").splitlines()[trace_before:]
+            ]
+            require(any("exec" in invocation for invocation in invocations), f"{scenario} missed exec")
+            auth_shas = [
+                json.loads(line)
+                for line in exec_auth_trace.read_text(encoding="utf-8").splitlines()[auth_trace_before:]
+            ]
+            require(len(auth_shas) == 1 and isinstance(auth_shas[0], str), f"{scenario} account was absent")
+            diagnostic = result.stdout + result.stderr
+            require(
+                "synthetic-refresh-token" not in diagnostic,
+                f"synthetic ChatGPT credential appeared in {scenario} diagnostics",
+            )
+            return auth_shas[0]
+
+        rewrite_openai_api.write_text("enabled", encoding="utf-8")
+        try:
+            release_project_chatgpt_sha = project_chatgpt_review(
+                release_helper,
+                scratch / "release-project-chatgpt-status.json",
+                "v0.12.0 trusted-project ChatGPT review",
+            )
+            candidate_project_chatgpt_sha = project_chatgpt_review(
+                helper,
+                scratch / "candidate-project-chatgpt-status.json",
+                "candidate trusted-project ChatGPT review",
+            )
+        finally:
+            rewrite_openai_api.unlink(missing_ok=True)
+        expected_project_chatgpt_sha = hashlib.sha256(project_chatgpt_auth_before).hexdigest()
+        require(
+            release_project_chatgpt_sha == expected_project_chatgpt_sha
+            and candidate_project_chatgpt_sha == expected_project_chatgpt_sha,
+            "trusted-project ChatGPT account changed across the upgrade",
+        )
+        require(
+            project_chatgpt_auth_path.read_bytes() == project_chatgpt_auth_before,
+            "trusted-project ChatGPT auth bytes changed",
+        )
+
         system_config_path.write_text(
             'forced_login_method = "chatgpt"\n'
             f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
@@ -648,7 +839,212 @@ def main() -> None:
             SYNTHETIC_API_KEY not in api_result.stdout + api_result.stderr,
             "synthetic API key appeared in diagnostics",
         )
+        default_chatgpt_home = scratch / "default-chatgpt-codex-home"
+        default_chatgpt_home.mkdir()
+        (default_chatgpt_home / "config.toml").write_text(
+            'cli_auth_credentials_store = "file"\n', encoding="utf-8",
+        )
+        default_chatgpt_env = signed_out_env.copy()
+        default_chatgpt_env.update({
+            "CODEX_HOME": str(default_chatgpt_home),
+            "CODEX_API_KEY": SYNTHETIC_API_KEY,
+        })
+        default_chatgpt_status_path = scratch / "default-chatgpt-status.json"
+        default_chatgpt_trace_before = len(
+            invocation_trace.read_text(encoding="utf-8").splitlines()
+        )
+        default_chatgpt_requests_before = len(ProofHandler.requests)
+        default_chatgpt_command = list(helper_command)
+        default_chatgpt_command[default_chatgpt_command.index(codex)] = str(wrapper)
+        default_chatgpt_command.extend([
+            "--status-output", str(default_chatgpt_status_path),
+        ])
+        default_chatgpt_result = run(
+            default_chatgpt_command, repo, default_chatgpt_env,
+        )
+        require(default_chatgpt_result.returncode == 1, "system ChatGPT default did not stop")
+        require(default_chatgpt_status_path.is_file(), "system ChatGPT default status was absent")
+        default_chatgpt_status = json.loads(
+            default_chatgpt_status_path.read_text(encoding="utf-8")
+        )
+        require(
+            default_chatgpt_status.get("status") == "reviewer_unavailable"
+            and default_chatgpt_status.get("reviewer_exit_code") is None,
+            "system ChatGPT default launched the reviewer",
+        )
+        default_chatgpt_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()[
+                default_chatgpt_trace_before:
+            ]
+        ]
+        require(
+            sum(
+                invocation[-2:] == ["login", "status"]
+                for invocation in default_chatgpt_invocations
+            ) == 1,
+            "system ChatGPT default changed the bounded login probe",
+        )
+        require(
+            not any("exec" in invocation for invocation in default_chatgpt_invocations),
+            "system ChatGPT default reached codex exec",
+        )
+        require(
+            len(ProofHandler.requests) == default_chatgpt_requests_before,
+            "system ChatGPT default made an HTTP request before refusal",
+        )
+        require(
+            SYNTHETIC_API_KEY not in default_chatgpt_result.stdout + default_chatgpt_result.stderr,
+            "system ChatGPT default key appeared in diagnostics",
+        )
         system_config_path.unlink()
+
+        requirements_path.write_text(
+            'allowed_login_methods = ["api", "chatgpt"]\n'
+            'forced_login_method = "chatgpt"\n',
+            encoding="utf-8",
+        )
+        ignored_requirement_home = scratch / "ignored-requirement-codex-home"
+        ignored_requirement_home.mkdir()
+        ignored_requirement_target = scratch / "ignored-requirement-auth.json"
+        (ignored_requirement_home / "config.toml").write_text(
+            "\n".join((
+                'model_provider = "review_api"',
+                'cli_auth_credentials_store = "file"',
+                "",
+                "[model_providers.review_api]",
+                'name = "AI-1197 ignored requirement fallback"',
+                'base_url = "https://api.openai.com/v1"',
+                'wire_api = "responses"',
+                "requires_openai_auth = false",
+                "",
+                "[model_providers.review_api.auth]",
+                f"command = {json.dumps(str(fallback_token_command))}",
+                "",
+            )),
+            encoding="utf-8",
+        )
+        ignored_requirement_env = signed_out_env.copy()
+        ignored_requirement_env["CODEX_HOME"] = str(ignored_requirement_home)
+        ignored_requirement_seed = run(
+            [
+                codex,
+                "-c",
+                'cli_auth_credentials_store="file"',
+                "login",
+                "--with-api-key",
+            ],
+            repo,
+            ignored_requirement_env,
+            input_text=SYNTHETIC_FILE_KEY,
+        )
+        require(
+            ignored_requirement_seed.returncode == 0,
+            "ignored-requirement file API login could not be seeded",
+        )
+        ignored_requirement_auth = ignored_requirement_home / "auth.json"
+        ignored_requirement_auth.replace(ignored_requirement_target)
+        ignored_requirement_auth.symlink_to(ignored_requirement_target)
+        require(
+            ignored_requirement_auth.is_symlink(),
+            "ignored-requirement account was not symlinked",
+        )
+        ignored_requirement_before = ignored_requirement_target.read_bytes()
+        ignored_requirement_status = run(
+            [codex, "login", "status"], repo, ignored_requirement_env,
+        )
+        require(
+            ignored_requirement_status.returncode == 0,
+            "native Codex applied the config-only requirement key",
+        )
+
+        def ignored_requirement_review(
+            helper_path: Path,
+            status_path: Path,
+            scenario: str,
+        ) -> str:
+            trace_before = len(invocation_trace.read_text(encoding="utf-8").splitlines())
+            auth_trace_before = len(
+                exec_auth_trace.read_text(encoding="utf-8").splitlines()
+            ) if exec_auth_trace.exists() else 0
+            requests_before = len(ProofHandler.authorization_headers)
+            result = run(
+                [
+                    sys.executable,
+                    str(helper_path),
+                    "--mode",
+                    "branch",
+                    "--base",
+                    "HEAD~1",
+                    "--codex-bin",
+                    str(wrapper),
+                    "--model",
+                    "proof-model",
+                    "--engine-timeout-seconds",
+                    "20",
+                    "--status-output",
+                    str(status_path),
+                    "--no-web-search",
+                ],
+                repo,
+                ignored_requirement_env,
+            )
+            require(result.returncode != 0, f"disposable {scenario} unexpectedly succeeded")
+            require(status_path.is_file(), f"{scenario} status was absent")
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            require(status.get("reviewer_exit_code") is not None, f"{scenario} missed exec")
+            invocations = [
+                json.loads(line)
+                for line in invocation_trace.read_text(encoding="utf-8").splitlines()[trace_before:]
+            ]
+            require(any("exec" in invocation for invocation in invocations), f"{scenario} missed exec")
+            headers = ProofHandler.authorization_headers[requests_before:]
+            require(headers, f"{scenario} did not reach the disposable endpoint")
+            require(
+                all(header == f"Bearer {SYNTHETIC_FILE_KEY}" for header in headers),
+                f"{scenario} changed to the configured fallback",
+            )
+            auth_shas = [
+                json.loads(line)
+                for line in exec_auth_trace.read_text(encoding="utf-8").splitlines()[auth_trace_before:]
+            ]
+            require(len(auth_shas) == 1 and isinstance(auth_shas[0], str), f"{scenario} account was absent")
+            diagnostic = result.stdout + result.stderr
+            require(
+                SYNTHETIC_FILE_KEY not in diagnostic
+                and SYNTHETIC_FALLBACK_KEY not in diagnostic,
+                f"synthetic key appeared in {scenario} diagnostics",
+            )
+            return auth_shas[0]
+
+        rewrite_openai_api.write_text("enabled", encoding="utf-8")
+        try:
+            release_ignored_requirement_sha = ignored_requirement_review(
+                release_helper,
+                scratch / "release-ignored-requirement-status.json",
+                "v0.12.0 ignored-requirement review",
+            )
+            candidate_ignored_requirement_sha = ignored_requirement_review(
+                helper,
+                scratch / "candidate-ignored-requirement-status.json",
+                "candidate ignored-requirement review",
+            )
+        finally:
+            rewrite_openai_api.unlink(missing_ok=True)
+        expected_ignored_requirement_sha = hashlib.sha256(
+            ignored_requirement_before
+        ).hexdigest()
+        require(
+            release_ignored_requirement_sha == expected_ignored_requirement_sha
+            and candidate_ignored_requirement_sha == expected_ignored_requirement_sha,
+            "ignored-requirement account changed across the upgrade",
+        )
+        require(
+            ignored_requirement_auth.is_symlink()
+            and ignored_requirement_target.read_bytes() == ignored_requirement_before,
+            "ignored-requirement symlink or auth bytes changed",
+        )
+        requirements_path.unlink()
 
         requirements_path.write_text(
             'allowed_login_methods = ["api"]\n', encoding="utf-8",
@@ -1043,19 +1439,6 @@ def main() -> None:
         ]
         require(direct_lines != ["Not logged in"], "direct keyring account was not selected")
 
-        release_source = run(
-            [
-                "git",
-                "show",
-                f"{RELEASE_COMMIT}:skills/autoreview/scripts/autoreview",
-            ],
-            ROOT,
-            keyring_env,
-        )
-        require(release_source.returncode == 0, "v0.12.0 helper was unavailable")
-        release_helper = scratch / "autoreview-v0.12.0"
-        release_helper.write_text(release_source.stdout, encoding="utf-8")
-
         def account_review(
             helper_path: Path,
             status_path: Path,
@@ -1256,23 +1639,6 @@ def main() -> None:
         )
         excluded_api_home = scratch / "excluded-api-codex-home"
         excluded_api_home.mkdir()
-        fallback_token_command = scratch / "fallback-token.cmd"
-        fallback_token_command.write_text(
-            f"@echo off\r\necho {SYNTHETIC_FALLBACK_KEY}\r\n",
-            encoding="utf-8",
-        )
-        require(
-            os.access(fallback_token_command, os.X_OK),
-            "fallback token command was not executable",
-        )
-        fallback_token_result = run(
-            [str(fallback_token_command)], repo, signed_out_env,
-        )
-        require(
-            fallback_token_result.returncode == 0
-            and fallback_token_result.stdout.strip() == SYNTHETIC_FALLBACK_KEY,
-            "fallback token command did not return its token",
-        )
         (excluded_api_home / "config.toml").write_text(
             "\n".join((
                 'model_provider = "review_api"',
@@ -1569,8 +1935,21 @@ def main() -> None:
         print("trusted_project_keyring_login_probe_count=1")
         print("trusted_project_keyring_codex_exec_reached=true")
         print("trusted_project_keyring_requests_before_exec=0")
+        print("trusted_project_chatgpt_release_exec_reached=true")
+        print("trusted_project_chatgpt_candidate_exec_reached=true")
+        print("trusted_project_chatgpt_account_preserved=true")
+        print("trusted_project_chatgpt_auth_bytes_unchanged=true")
         print(f"api_override_reviewer_exit={api_status['reviewer_exit_code']}")
         print("api_override_endpoint_received=true")
+        print("system_chatgpt_default_status=reviewer_unavailable")
+        print("system_chatgpt_default_reviewer_exit_null=true")
+        print("system_chatgpt_default_codex_exec_launches=0")
+        print("system_chatgpt_default_preflight_http_requests=0")
+        print("requirements_forced_login_ignored_by_native=true")
+        print("requirements_forced_login_release_file_account=true")
+        print("requirements_forced_login_candidate_file_account=true")
+        print("requirements_forced_login_symlink_preserved=true")
+        print("requirements_forced_login_auth_bytes_unchanged=true")
         print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")
         print("managed_api_disagreement_reached_codex_exec=true")
         print("missing_login_fallback_before_link=true")
