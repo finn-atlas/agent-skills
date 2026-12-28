@@ -1,30 +1,43 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import base64
 import http.server
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-proof"
+SYNTHETIC_FILE_KEY = "synthetic-ai-1197-file-proof"
 ENV_KEY = "OpenAI_Api_Key"
 RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
 
 class ProofHandler(http.server.BaseHTTPRequestHandler):
     requests: list[tuple[str, bool]] = []
+    authorization_headers: list[str | None] = []
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
-        self.requests.append((self.path, self.headers.get("Authorization") == f"Bearer {SYNTHETIC_KEY}"))
+        authorization = self.headers.get("Authorization")
+        self.authorization_headers.append(authorization)
+        self.requests.append((
+            self.path,
+            authorization in {
+                f"Bearer {SYNTHETIC_KEY}",
+                f"Bearer {SYNTHETIC_FILE_KEY}",
+            },
+        ))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
         self.send_response(500)
         self.send_header("Content-Type", "application/json")
@@ -59,6 +72,52 @@ def require(condition: bool, message: str) -> None:
         raise RuntimeError(message)
 
 
+def synthetic_chatgpt_auth() -> str:
+    def encoded(value: object) -> str:
+        return base64.urlsafe_b64encode(
+            json.dumps(value).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+
+    claims = {
+        "exp": int(time.time()) + 3600,
+        "iat": int(time.time()),
+        "sub": "synthetic-ai-1197",
+        "email": "proof@invalid.example",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "synthetic-ai-1197-account",
+            "chatgpt_plan_type": "team",
+        },
+    }
+    token = ".".join((
+        encoded({"alg": "RS256", "typ": "JWT"}),
+        encoded(claims),
+        base64.urlsafe_b64encode(b"synthetic-signature").decode("ascii").rstrip("="),
+    ))
+    return json.dumps({
+        "OPENAI_API_KEY": None,
+        "tokens": {
+            "id_token": token,
+            "access_token": token,
+            "refresh_token": "synthetic-refresh",
+            "account_id": "synthetic-ai-1197-account",
+        },
+        "last_refresh": "2026-12-28T00:00:00Z",
+    })
+
+
+def tree_snapshot(root: Path) -> tuple[list[str], dict[str, bytes]]:
+    paths = sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+    )
+    files = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    return paths, files
+
+
 def main() -> None:
     require(os.name == "nt", "native Windows is required")
     codex = shutil.which("codex")
@@ -74,26 +133,6 @@ def main() -> None:
     requirements_path = Path(os.environ["ProgramData"]) / "OpenAI" / "Codex" / "requirements.toml"
     require(not requirements_path.exists(), "hosted runner already has managed requirements")
     requirements_path.parent.mkdir(parents=True, exist_ok=True)
-    requirements_path.write_text(
-        "\n".join(
-            [
-                'allowed_login_methods = ["chatgpt"]',
-                'model_provider = "gateway"',
-                'allowed_model_providers = ["gateway"]',
-                "",
-                "[model_providers.gateway]",
-                'name = "AI-1197 disposable gateway"',
-                f'base_url = "http://127.0.0.1:{port}/v1"',
-                f'env_key = "{ENV_KEY}"',
-                'wire_api = "responses"',
-                "requires_openai_auth = true",
-                "request_max_retries = 0",
-                "stream_max_retries = 0",
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
 
     with tempfile.TemporaryDirectory(prefix="ai-1197-proof-") as scratch_text:
         scratch = Path(scratch_text)
@@ -120,18 +159,6 @@ def main() -> None:
         require(run(["git", "add", "proof.txt"], repo, env).returncode == 0, "second Git add failed")
         require(run(["git", "commit", "-m", "after"], repo, env).returncode == 0, "second commit failed")
 
-        login = run([codex, "login", "status"], repo, env)
-        login_lines = [line.strip() for line in (login.stdout + "\n" + login.stderr).splitlines() if line.strip()]
-        require(login.returncode == 1 and login_lines == ["Not logged in"], "account storage was not empty")
-        startup = run([codex, "app-server", "--print-startup-config"], repo, env)
-        require(startup.returncode == 0, "Codex startup policy probe failed")
-        payload = json.loads(startup.stdout)
-        requirements = payload["configRequirements"]["requirements"]
-        provider = requirements["modelProviders"]["gateway"]
-        require(requirements["modelProvider"] == "gateway", "managed provider was not selected")
-        require(provider["env_key"] == ENV_KEY, "mixed-case provider variable changed")
-        require(provider["requires_openai_auth"] is True, "account-auth requirement was not preserved")
-
         helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
         helper_command = [
             sys.executable,
@@ -149,6 +176,136 @@ def main() -> None:
             "20",
             "--no-web-search",
         ]
+
+        invocation_trace = scratch / "signed-out-invocations.jsonl"
+        wrapper_script = scratch / "codex-proof-wrapper.py"
+        wrapper_script.write_text(
+            "\n".join((
+                "import json",
+                "from pathlib import Path",
+                "import subprocess",
+                "import sys",
+                f"codex = {json.dumps(codex)}",
+                f"trace = Path({json.dumps(str(invocation_trace))})",
+                "with trace.open('a', encoding='utf-8') as output:",
+                "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
+                "result = subprocess.run([codex, *sys.argv[1:]], stdin=sys.stdin.buffer, "
+                "stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, check=False)",
+                "raise SystemExit(result.returncode)",
+                "",
+            )),
+            encoding="utf-8",
+        )
+        wrapper = scratch / "codex-proof-wrapper.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{wrapper_script}" %*\r\n',
+            encoding="utf-8",
+        )
+        signed_out_env = env.copy()
+        signed_out_env.pop("OPENAI_API_KEY", None)
+        signed_out_env.pop("CODEX_API_KEY", None)
+        signed_out_status_path = scratch / "signed-out-status.json"
+        signed_out_command = list(helper_command)
+        signed_out_command[signed_out_command.index(codex)] = str(wrapper)
+        signed_out_command.extend(["--status-output", str(signed_out_status_path)])
+        signed_out = run(signed_out_command, repo, signed_out_env)
+        require(signed_out.returncode == 1, "signed-out candidate did not stop")
+        require(signed_out_status_path.is_file(), "signed-out candidate status was absent")
+        signed_out_status = json.loads(signed_out_status_path.read_text(encoding="utf-8"))
+        require(signed_out_status.get("status") == "reviewer_unavailable", "signed-out status changed")
+        require(signed_out_status.get("reviewer_exit_code") is None, "signed-out reviewer launched")
+        require(signed_out_status.get("report_produced") is False, "signed-out report was produced")
+        signed_out_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ]
+        require(
+            not any("exec" in invocation for invocation in signed_out_invocations),
+            "signed-out candidate launched codex exec",
+        )
+
+        interactive_home = scratch / "interactive-codex-home"
+        interactive_home.mkdir()
+        (interactive_home / "auth.json").write_text(
+            synthetic_chatgpt_auth(), encoding="utf-8",
+        )
+        (interactive_home / "config.toml").write_text(
+            "\n".join((
+                f'chatgpt_base_url = "http://127.0.0.1:{port}/interactive-only"',
+                'cli_auth_credentials_store = "file"',
+                "",
+            )),
+            encoding="utf-8",
+        )
+        cache_marker = interactive_home / "cache" / "marker"
+        cache_marker.parent.mkdir()
+        cache_marker.write_text("unchanged", encoding="utf-8")
+        interactive_env = signed_out_env.copy()
+        interactive_env["CODEX_HOME"] = str(interactive_home)
+        interactive_login = run([codex, "login", "status"], repo, interactive_env)
+        require(interactive_login.returncode == 0, "synthetic ChatGPT account was ineligible")
+        interactive_before = tree_snapshot(interactive_home)
+        requests_before_interactive = len(ProofHandler.requests)
+        helper_module = runpy.run_path(str(helper))
+
+        class StopAfterPreflight(Exception):
+            pass
+
+        def stop_after_preflight(*_args: object, **_kwargs: object) -> list[str]:
+            raise StopAfterPreflight
+
+        helper_module["codex_command"] = stop_after_preflight
+        old_argv = sys.argv
+        old_environment = os.environ.copy()
+        try:
+            os.environ.clear()
+            os.environ.update(interactive_env)
+            sys.argv = [
+                str(helper), "--mode", "branch", "--base", "HEAD~1",
+                "--codex-bin", codex, "--model", "proof-model",
+                "--codex-no-fallback", "--engine-timeout-seconds", "20",
+                "--no-web-search",
+            ]
+            reviewer = helper_module["reviewer_args"](helper_module["parse_args"]())[0]
+            try:
+                helper_module["run_codex"](reviewer, repo, "preflight proof")
+            except StopAfterPreflight:
+                pass
+            else:
+                raise RuntimeError("interactive proof did not reach the reviewer boundary")
+        finally:
+            sys.argv = old_argv
+            os.environ.clear()
+            os.environ.update(old_environment)
+        require(
+            len(ProofHandler.requests) == requests_before_interactive,
+            "interactive endpoint received an authenticated preflight request",
+        )
+        require(tree_snapshot(interactive_home) == interactive_before, "operator cache changed")
+
+        requirements_path.write_text(
+            "\n".join(
+                [
+                    'allowed_login_methods = ["chatgpt"]',
+                    'model_provider = "gateway"',
+                    'allowed_model_providers = ["gateway"]',
+                    "",
+                    "[model_providers.gateway]",
+                    'name = "AI-1197 disposable gateway"',
+                    f'base_url = "http://127.0.0.1:{port}/v1"',
+                    f'env_key = "{ENV_KEY}"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = true",
+                    "request_max_retries = 0",
+                    "stream_max_retries = 0",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        login = run([codex, "login", "status"], repo, env)
+        login_lines = [line.strip() for line in (login.stdout + "\n" + login.stderr).splitlines() if line.strip()]
+        require(login.returncode == 1 and login_lines == ["Not logged in"], "account storage was not empty")
         helper_result = run(helper_command, repo, env)
         require(ProofHandler.requests, "shipped helper never reached the disposable provider")
         require(all(valid for _path, valid in ProofHandler.requests), "provider request did not use the synthetic key")
@@ -284,7 +441,10 @@ def main() -> None:
             require(result.returncode != 0, f"disposable {scenario} review unexpectedly succeeded")
             if not status_path.is_file():
                 diagnostic = result.stderr[-4000:]
-                require(SYNTHETIC_KEY not in diagnostic, f"synthetic key appeared in {scenario} diagnostic")
+                require(
+                    SYNTHETIC_KEY not in diagnostic and SYNTHETIC_FILE_KEY not in diagnostic,
+                    f"synthetic key appeared in {scenario} diagnostic",
+                )
                 print("missing_status_stderr=" + diagnostic.replace(str(scratch), "<scratch>"))
             require(status_path.is_file(), f"{scenario} review status was absent")
             status = json.loads(status_path.read_text(encoding="utf-8"))
@@ -322,44 +482,63 @@ def main() -> None:
         file_env.pop("CODEX_API_KEY", None)
         file_env.pop("OPENAI_API_KEY", None)
         file_env["ProgramData"] = str(decoy_program_data)
-        file_seeded = run(
-            [codex, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],
+        direct_keyring_seeded = run(
+            [
+                codex,
+                "-c",
+                "features.secret_auth_storage=false",
+                "-c",
+                'cli_auth_credentials_store="keyring"',
+                "login",
+                "--with-api-key",
+            ],
             repo,
             file_env,
             input_text=SYNTHETIC_KEY,
         )
+        require(direct_keyring_seeded.returncode == 0, "direct keyring account could not be seeded")
+        file_seeded = run(
+            [codex, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],
+            repo,
+            file_env,
+            input_text=SYNTHETIC_FILE_KEY,
+        )
         require(file_seeded.returncode == 0, "file account could not be seeded")
         require((file_home / "auth.json").is_file(), "file account was not written")
+        file_auth_before = (file_home / "auth.json").read_bytes()
         system_config_path.write_text(
             "\n".join(
                 [
                     'model_provider = "openai"',
                     f'openai_base_url = "http://127.0.0.1:{port}/v1"',
-                    'cli_auth_credentials_store = "keyring"',
                     "",
                     "[features]",
-                    "secret_auth_storage = true",
+                    "secret_auth_storage = false",
                     "",
                 ]
             ),
             encoding="utf-8",
         )
-        keyring_status = run([codex, "login", "status"], repo, file_env)
-        keyring_lines = [
-            line.strip()
-            for line in (keyring_status.stdout + "\n" + keyring_status.stderr).splitlines()
-            if line.strip()
-        ]
-        require(
-            SYNTHETIC_KEY not in keyring_status.stdout + keyring_status.stderr,
-            "synthetic key appeared in keyring status",
+        requirements_path.write_text(
+            'cli_auth_credentials_store = "auto"\n',
+            encoding="utf-8",
         )
-        print(f"empty_keyring_exit={keyring_status.returncode}")
-        print(f"empty_keyring_line_count={len(keyring_lines)}")
-        print(f"empty_keyring_not_logged_in={'Not logged in' in keyring_lines}")
+        keyring_status = run(
+            [
+                codex,
+                "-c",
+                "features.secret_auth_storage=false",
+                "-c",
+                'cli_auth_credentials_store="keyring"',
+                "login",
+                "status",
+            ],
+            repo,
+            file_env,
+        )
         require(
-            keyring_status.returncode == 1 and "Not logged in" in keyring_lines,
-            "system-selected keyring was not empty",
+            keyring_status.returncode == 0,
+            "direct keyring account was unavailable",
         )
         file_status = run(
             [codex, "-c", 'cli_auth_credentials_store="file"', "login", "status"],
@@ -367,29 +546,61 @@ def main() -> None:
             file_env,
         )
         require(file_status.returncode == 0, "file account was unavailable")
-        requests_before_file = len(ProofHandler.requests)
+        requests_before_release_file = len(ProofHandler.requests)
         release_file_status, release_file_result = account_review(
             release_helper,
             scratch / "release-file-status.json",
             file_env,
-            "file-auth",
+            "managed-auto-file-auth",
         )
+        release_file_headers = ProofHandler.authorization_headers[requests_before_release_file:]
+        requests_before_candidate_file = len(ProofHandler.requests)
         candidate_file_status, candidate_file_result = account_review(
             helper,
             scratch / "candidate-file-status.json",
             file_env,
-            "file-auth",
+            "managed-auto-file-auth",
         )
+        candidate_file_headers = ProofHandler.authorization_headers[requests_before_candidate_file:]
         for label, result in (
             ("release", release_file_result),
             ("candidate", candidate_file_result),
         ):
             diagnostic = result.stderr[-4000:]
-            require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in file-auth diagnostic")
+            require(
+                SYNTHETIC_KEY not in diagnostic and SYNTHETIC_FILE_KEY not in diagnostic,
+                "synthetic key appeared in file-auth diagnostic",
+            )
             print(f"{label}_file_stderr=" + diagnostic.replace(str(scratch), "<scratch>"))
-        file_requests = ProofHandler.requests[requests_before_file:]
-        require(len(file_requests) >= 2, "file-auth reviews did not reach the endpoint")
-        require(all(valid for _path, valid in file_requests), "file account changed")
+        require(release_file_headers, "v0.12.0 managed-auto review did not reach the endpoint")
+        require(candidate_file_headers, "candidate managed-auto review did not reach the endpoint")
+        expected_file_header = f"Bearer {SYNTHETIC_FILE_KEY}"
+        require(
+            all(header == expected_file_header for header in release_file_headers),
+            "v0.12.0 managed-auto account changed",
+        )
+        require(
+            all(header == expected_file_header for header in candidate_file_headers),
+            "candidate managed-auto account changed",
+        )
+        require((file_home / "auth.json").read_bytes() == file_auth_before, "file account record changed")
+        require(
+            run(
+                [
+                    codex,
+                    "-c",
+                    "features.secret_auth_storage=false",
+                    "-c",
+                    'cli_auth_credentials_store="keyring"',
+                    "login",
+                    "status",
+                ],
+                repo,
+                file_env,
+            ).returncode == 0,
+            "direct keyring account record changed",
+        )
+        requirements_path.unlink()
 
         system_config_path.write_text(
             "\n".join(
@@ -453,6 +664,11 @@ def main() -> None:
 
         print(f"windows={sys.getwindowsversion().major}.{sys.getwindowsversion().minor}.{sys.getwindowsversion().build}")
         print(f"codex={version.stdout.strip()}")
+        print("signed_out_status=reviewer_unavailable")
+        print("signed_out_reviewer_exit_null=true")
+        print("signed_out_codex_exec_launches=0")
+        print("interactive_preflight_authenticated_requests=0")
+        print("interactive_operator_cache_unchanged=true")
         print("empty_account_storage=true")
         print("managed_mixed_case_env_key=true")
         print("shipped_helper_endpoint_received=true")
@@ -466,8 +682,10 @@ def main() -> None:
         print("known_folder_ignores_program_data_environment=true")
         print(f"release_file_reviewer_exit={release_file_status['reviewer_exit_code']}")
         print(f"candidate_file_reviewer_exit={candidate_file_status['reviewer_exit_code']}")
-        print("system_keyring_empty=true")
-        print("file_account_preserved=true")
+        print("managed_auto_release_file_account=true")
+        print("managed_auto_candidate_file_account=true")
+        print("managed_auto_file_record_preserved=true")
+        print("managed_auto_keyring_record_preserved=true")
         print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
         print("system_provider_empty_account=true")
         print("system_provider_codex_api_key_unset=true")
