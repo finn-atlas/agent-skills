@@ -272,7 +272,10 @@ def main() -> None:
                 ["sudo", "tee", str(legacy_path)],
                 ROOT,
                 os.environ.copy(),
-                input_text='forced_login_method = "api"\n',
+                input_text=(
+                    'forced_login_method = "api"\n'
+                    f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+                ),
             )
             require(written.returncode == 0, "managed API policy was not written")
             (codex_home / "config.toml").write_text(

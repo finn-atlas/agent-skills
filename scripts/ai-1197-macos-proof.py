@@ -144,7 +144,10 @@ def main() -> None:
             )
 
             preference = scratch / "com.openai.codex.plist"
-            managed_config = 'cli_auth_credentials_store = "keyring"\n'
+            managed_config = (
+                'cli_auth_credentials_store = "keyring"\n'
+                f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+            )
             with preference.open("wb") as output:
                 plistlib.dump({
                     "config_toml_base64": base64.b64encode(
@@ -172,7 +175,13 @@ def main() -> None:
             helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
             helper_module = runpy.run_path(str(helper))
             config_layer, requirements_layer = helper_module["codex_macos_managed_layers"]()
-            require(config_layer == {"cli_auth_credentials_store": "keyring"}, "forced config preference was not active")
+            require(
+                config_layer == {
+                    "cli_auth_credentials_store": "keyring",
+                    "openai_base_url": f"http://127.0.0.1:{port}/v1",
+                },
+                "forced config preference was not active",
+            )
             require(requirements_layer is None, "unexpected forced requirements preference was active")
             policy = helper_module["codex_system_auth_policy"]()
             require(policy is not None, "candidate policy was unavailable")
