@@ -553,6 +553,7 @@ def main() -> None:
 
         def run_with_runtime_link_denied(
             command: list[str], command_env: dict[str, str],
+            *, create_home: bool = False,
         ) -> subprocess.CompletedProcess[str]:
             principal_result = run(["whoami"], ROOT, os.environ.copy())
             require(principal_result.returncode == 0, "Windows principal was unavailable")
@@ -570,10 +571,11 @@ def main() -> None:
                         runtime_home = runtime_path / "codex-home"
                         if runtime_path in existing or runtime_home in denied_homes:
                             continue
-                        try:
-                            runtime_home.mkdir(exist_ok=True)
-                        except OSError:
-                            continue
+                        if create_home:
+                            try:
+                                runtime_home.mkdir(exist_ok=True)
+                            except OSError:
+                                continue
                         if not runtime_home.is_dir():
                             continue
                         denied = run(
@@ -1226,7 +1228,9 @@ def main() -> None:
                 "--no-web-search",
             ]
             try:
-                result = run_with_runtime_link_denied(command, excluded_api_env)
+                result = run_with_runtime_link_denied(
+                    command, excluded_api_env, create_home=True,
+                )
             finally:
                 ProofHandler.exec_marker = None
             require(result.returncode != 0, f"disposable {scenario} unexpectedly succeeded")
