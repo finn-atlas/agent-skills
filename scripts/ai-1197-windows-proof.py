@@ -479,7 +479,7 @@ def main() -> None:
         project_keyring_env.update({
             "CODEX_HOME": str(project_keyring_home),
             "CODEX_AUTHAPI_BASE_URL": f"http://127.0.0.1:{port}",
-            "OPENAI_API_KEY": SYNTHETIC_KEY,
+            "CODEX_API_KEY": SYNTHETIC_KEY,
             "TEMP": str(project_root),
             "TMP": str(project_root),
             "TMPDIR": str(project_root),
