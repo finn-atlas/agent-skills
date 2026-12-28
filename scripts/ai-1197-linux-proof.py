@@ -91,8 +91,10 @@ def main() -> None:
     port = server.server_address[1]
     legacy_path = Path("/etc/codex/managed_config.toml")
     requirements_path = Path("/etc/codex/requirements.toml")
+    installed_wrapper = Path("/usr/local/bin/ai1197-codex-wrapper")
     require(not legacy_path.exists(), "hosted runner already has legacy managed config")
     require(not requirements_path.exists(), "hosted runner already has managed requirements")
+    require(not installed_wrapper.exists(), "hosted runner already has proof wrapper")
 
     try:
         installed = run(
@@ -362,7 +364,7 @@ def main() -> None:
             wrapper = scratch / "codex-wrapper"
             wrapper.write_text(
                 "\n".join((
-                    f"#!{sys.executable}",
+                    "#!/usr/bin/python3",
                     "import json, pathlib, subprocess, sys",
                     f"codex = {json.dumps(codex)}",
                     f"trace = pathlib.Path({json.dumps(str(trace))})",
@@ -382,6 +384,12 @@ def main() -> None:
                 encoding="utf-8",
             )
             wrapper.chmod(0o700)
+            installed = run(
+                ["sudo", "install", "-m", "0755", str(wrapper), str(installed_wrapper)],
+                ROOT,
+                os.environ.copy(),
+            )
+            require(installed.returncode == 0, "system proof wrapper could not be installed")
             ProofHandler.exec_marker = exec_marker
             symlink_env = env.copy()
             symlink_env["CODEX_HOME"] = str(source_home)
@@ -408,7 +416,7 @@ def main() -> None:
                         "--base",
                         "HEAD~1",
                         "--codex-bin",
-                        str(wrapper),
+                        str(installed_wrapper),
                         "--model",
                         "proof-model",
                         "--engine-timeout-seconds",
@@ -546,6 +554,16 @@ def main() -> None:
                 os.environ.copy(),
             )
             require(removed.returncode == 0 and not legacy_path.exists(), "legacy config cleanup failed")
+        if installed_wrapper.exists():
+            removed = run(
+                ["sudo", "rm", "--", str(installed_wrapper)],
+                ROOT,
+                os.environ.copy(),
+            )
+            require(
+                removed.returncode == 0 and not installed_wrapper.exists(),
+                "proof wrapper cleanup failed",
+            )
 
 
 if __name__ == "__main__":
