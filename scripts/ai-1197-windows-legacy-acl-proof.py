@@ -610,7 +610,11 @@ def main() -> None:
                     + json.dumps(status, sort_keys=True)
                 )
                 diagnostic_lower = diagnostic.lower()
-                redacted_diagnostic = diagnostic[-4000:].replace(
+                redacted_diagnostic = (
+                    diagnostic[-4000:]
+                    + "\ninvocations="
+                    + json.dumps(invocations, sort_keys=True)
+                ).replace(
                     str(scratch), "<scratch>",
                 ).replace(
                     SYNTHETIC_KEY, "<redacted>",
@@ -797,6 +801,7 @@ def main() -> None:
                         "no login",
                         "login is restricted",
                         "forced login",
+                        "provider name must not be empty",
                     ),
                 )
             finally:
@@ -854,6 +859,7 @@ def main() -> None:
                         "utf-8",
                         "utf8",
                         "expected value",
+                        "provider name must not be empty",
                     ),
                 )
             finally:
