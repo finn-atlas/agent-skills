@@ -1125,6 +1125,7 @@ def main() -> None:
         )
         excluded_api_env = signed_out_env.copy()
         excluded_api_env["CODEX_HOME"] = str(excluded_api_home)
+        print("policy_excluded_setup=true", flush=True)
         excluded_api_seed = run(
             [
                 codex,
@@ -1138,10 +1139,12 @@ def main() -> None:
             input_text=SYNTHETIC_FILE_KEY,
         )
         require(excluded_api_seed.returncode == 0, "excluded file API login could not be seeded")
+        print("policy_excluded_seed=true", flush=True)
         excluded_auth_path = excluded_api_home / "auth.json"
         require(excluded_auth_path.is_file(), "excluded file API login was absent")
         excluded_auth_before = excluded_auth_path.read_bytes()
         release_module = runpy.run_path(str(release_helper))
+        print("policy_excluded_release_loaded=true", flush=True)
         saved_environment = os.environ.copy()
         try:
             os.environ.clear()
@@ -1159,6 +1162,7 @@ def main() -> None:
                         f"{label} fallback validation failed: {exc}"
                     ) from None
                 require(fallback is not None, f"{label} fallback was unavailable")
+                print(f"policy_excluded_{label}_route=true", flush=True)
         finally:
             os.environ.clear()
             os.environ.update(saved_environment)
@@ -1182,6 +1186,7 @@ def main() -> None:
             len(ProofHandler.requests) == status_requests_before,
             "native policy status made an HTTP request",
         )
+        print("policy_excluded_native_status=true", flush=True)
         excluded_wrapper_status = run(
             [str(wrapper), "login", "status"], repo, excluded_api_env,
         )
@@ -1197,7 +1202,7 @@ def main() -> None:
             and excluded_wrapper_lines == ["Not logged in"],
             "wrapped native policy did not exclude the file API login",
         )
-        print("policy_excluded_native_status=true", flush=True)
+        print("policy_excluded_wrapper_status=true", flush=True)
 
         def policy_excluded_fallback_review(
             helper_path: Path,
