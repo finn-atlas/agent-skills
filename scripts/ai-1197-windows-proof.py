@@ -1631,7 +1631,9 @@ def main() -> None:
         )
         requirements_path.unlink()
 
-        system_config_path.write_text("# no system provider\n", encoding="utf-8")
+        system_config_path.write_text(
+            'cli_auth_credentials_store = "auto"\n', encoding="utf-8",
+        )
         requirements_path.write_text(
             'allowed_login_methods = ["api", "chatgpt"]\n',
             encoding="utf-8",
@@ -1980,6 +1982,7 @@ def main() -> None:
         print("policy_excluded_fallback_candidate_endpoint_received=true")
         print("policy_excluded_fallback_auth_bytes_unchanged=true")
         print("policy_excluded_fallback_windows_link_denied=true")
+        print("policy_excluded_system_auto_operator_file=true")
         print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
         print("system_provider_empty_account=true")
         print("system_provider_codex_api_key_unset=true")

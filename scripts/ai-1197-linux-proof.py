@@ -315,6 +315,76 @@ def main() -> None:
                 "synthetic CODEX_API_KEY appeared in diagnostics",
             )
 
+            codex_home.joinpath("config.toml").unlink()
+            written = run(
+                ["sudo", "tee", str(legacy_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=(
+                    'allowed_login_methods = ["chatgpt"]\n'
+                    f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+                ),
+            )
+            require(written.returncode == 0, "legacy login allowlist was not written")
+            legacy_allowlist_env = env.copy()
+            legacy_allowlist_env.pop("OPENAI_API_KEY", None)
+            legacy_allowlist_env["CODEX_API_KEY"] = SYNTHETIC_CODEX_KEY
+            status_requests_before = len(ProofHandler.requests)
+            legacy_allowlist_login = run(
+                [codex, "login", "status"], repo, legacy_allowlist_env,
+            )
+            legacy_allowlist_lines = [
+                line.strip()
+                for line in (
+                    legacy_allowlist_login.stdout
+                    + "\n"
+                    + legacy_allowlist_login.stderr
+                ).splitlines()
+                if line.strip()
+            ]
+            require(
+                legacy_allowlist_login.returncode == 1
+                and legacy_allowlist_lines == ["Not logged in"],
+                "legacy allowlist setup did not keep account storage empty",
+            )
+            require(
+                len(ProofHandler.requests) == status_requests_before,
+                "legacy allowlist login status made an HTTP request",
+            )
+            headers_before = len(ProofHandler.authorization_headers)
+            legacy_allowlist_status, legacy_allowlist_result = review(
+                helper,
+                scratch / "legacy-allowlist-status.json",
+                legacy_allowlist_env,
+            )
+            legacy_allowlist_headers = ProofHandler.authorization_headers[headers_before:]
+            require(
+                legacy_allowlist_headers,
+                "legacy allowlist review did not reach the endpoint",
+            )
+            require(
+                all(
+                    header == f"Bearer {SYNTHETIC_CODEX_KEY}"
+                    for header in legacy_allowlist_headers
+                ),
+                "legacy allowlist review changed the CODEX_API_KEY",
+            )
+            require(
+                SYNTHETIC_CODEX_KEY
+                not in legacy_allowlist_result.stdout + legacy_allowlist_result.stderr,
+                "legacy allowlist review disclosed the CODEX_API_KEY",
+            )
+            written = run(
+                ["sudo", "tee", str(legacy_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=(
+                    'forced_login_method = "api"\n'
+                    f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+                ),
+            )
+            require(written.returncode == 0, "managed API policy could not be restored")
+
             requirements_login_policy = 'allowed_login_methods = ["api", "chatgpt"]\n'
             written = run(
                 ["sudo", "tee", str(requirements_path)],
@@ -530,6 +600,9 @@ def main() -> None:
             print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")
             print("legacy_managed_api_overrode_operator_chatgpt=true")
             print("managed_api_codex_key_endpoint_received=true")
+            print(f"legacy_allowlist_reviewer_exit={legacy_allowlist_status['reviewer_exit_code']}")
+            print("legacy_allowlist_ignored_by_native=true")
+            print("legacy_allowlist_codex_key_endpoint_received=true")
             print("release_symlink_legacy_api_native=true")
             print("candidate_symlink_legacy_api_native=true")
             print("symlink_file_identity_preserved=true")
