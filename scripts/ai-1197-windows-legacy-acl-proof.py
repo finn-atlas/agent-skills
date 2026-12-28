@@ -10,11 +10,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-py311-proof"
+SYNTHETIC_FALLBACK_KEY = "synthetic-ai-1197-py311-fallback-proof"
+RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
 
 class ProofHandler(http.server.BaseHTTPRequestHandler):
@@ -205,6 +208,8 @@ def main() -> None:
             )
             trace = scratch / "wrapper-trace.jsonl"
             exec_marker = scratch / "exec-started"
+            link_denial_marker = scratch / "runtime-link-denied"
+            rewrite_review_api = scratch / "rewrite-review-api"
             wrapper_script = scratch / "codex-wrapper.py"
             wrapper_script.write_text(
                 "\n".join((
@@ -212,16 +217,28 @@ def main() -> None:
                     "from pathlib import Path",
                     "import subprocess",
                     "import sys",
+                    "import time",
                     f"codex = {json.dumps(codex)}",
                     f"shared_temp = Path({json.dumps(str(shared_temp))})",
                     f"trace = Path({json.dumps(str(trace))})",
                     f"exec_marker = Path({json.dumps(str(exec_marker))})",
+                    f"link_denial_marker = Path({json.dumps(str(link_denial_marker))})",
+                    f"rewrite_review_api = Path({json.dumps(str(rewrite_review_api))})",
+                    f"local_review_api = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
                     "arguments = list(sys.argv[1:])",
                     "probe_homes = list(shared_temp.rglob('probe-codex-home'))",
                     "probe_auth = list(shared_temp.rglob('probe-codex-home/auth.json'))",
+                    "if rewrite_review_api.exists() and 'exec' in arguments:",
+                    "    arguments = [local_review_api if argument.startswith('model_providers.review_api.base_url=') else argument for argument in arguments]",
+                    "    arguments[:0] = ['-c', 'model_providers.review_api.request_max_retries=0', '-c', 'model_providers.review_api.stream_max_retries=0']",
                     "with trace.open('a', encoding='utf-8') as output:",
                     "    output.write(json.dumps({'args': arguments, 'probe_homes': len(probe_homes), 'probe_auth': len(probe_auth)}) + '\\n')",
                     "if 'exec' in arguments:",
+                    "    deadline = time.monotonic() + 5",
+                    "    while not link_denial_marker.exists() and time.monotonic() < deadline:",
+                    "        time.sleep(0.01)",
+                    "    if rewrite_review_api.exists() and not link_denial_marker.exists():",
+                    "        raise SystemExit(70)",
                     "    exec_marker.write_text('started', encoding='utf-8')",
                     "result = subprocess.run([codex, *arguments], stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, check=False)",
                     "raise SystemExit(result.returncode)",
@@ -235,6 +252,18 @@ def main() -> None:
                 encoding="utf-8",
             )
             helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
+            release_source = run(
+                [
+                    "git",
+                    "show",
+                    f"{RELEASE_COMMIT}:skills/autoreview/scripts/autoreview",
+                ],
+                ROOT,
+                base_env,
+            )
+            require(release_source.returncode == 0, "v0.12.0 helper was unavailable")
+            release_helper = scratch / "autoreview-v0.12.0"
+            release_helper.write_text(release_source.stdout, encoding="utf-8")
             ProofHandler.exec_marker = exec_marker
 
             def review(
@@ -317,11 +346,263 @@ def main() -> None:
                 )
                 return result
 
+            def run_with_runtime_link_denied(
+                command: list[str],
+                command_env: dict[str, str],
+            ) -> subprocess.CompletedProcess[str]:
+                existing = set(shared_temp.glob("autoreview-codex-runtime.*"))
+                if link_denial_marker.exists():
+                    link_denial_marker.unlink()
+                ready = threading.Event()
+                stop = threading.Event()
+                denied_homes: list[Path] = []
+
+                def deny_link_creation() -> None:
+                    while not stop.is_set():
+                        for runtime_path in shared_temp.glob(
+                            "autoreview-codex-runtime.*"
+                        ):
+                            runtime_home = runtime_path / "codex-home"
+                            if runtime_path in existing or runtime_home in denied_homes:
+                                continue
+                            try:
+                                runtime_home.mkdir(exist_ok=True)
+                            except OSError:
+                                continue
+                            denied = run(
+                                [
+                                    "icacls",
+                                    str(runtime_home),
+                                    "/deny",
+                                    f"*{user_sid}:(WD)",
+                                ],
+                                ROOT,
+                                base_env,
+                            )
+                            if denied.returncode == 0:
+                                denied_homes.append(runtime_home)
+                                link_denial_marker.write_text(
+                                    "denied", encoding="utf-8",
+                                )
+                                ready.set()
+                        time.sleep(0.01)
+
+                worker = threading.Thread(target=deny_link_creation, daemon=True)
+                worker.start()
+                try:
+                    result = run(command, repo, command_env)
+                finally:
+                    stop.set()
+                    worker.join(timeout=5)
+                    for runtime_home in denied_homes:
+                        if runtime_home.exists():
+                            run(
+                                [
+                                    "icacls",
+                                    str(runtime_home),
+                                    "/remove:d",
+                                    f"*{user_sid}",
+                                ],
+                                ROOT,
+                                base_env,
+                            )
+                require(ready.is_set(), "Windows runtime link denial was not applied")
+                return result
+
+            def fallback_review(
+                helper_path: Path,
+                codex_home: Path,
+                status_name: str,
+                scenario: str,
+                expected_probe_count: int,
+            ) -> subprocess.CompletedProcess[str]:
+                review_env = env.copy()
+                review_env["CODEX_HOME"] = str(codex_home)
+                review_env["TEMP"] = str(shared_temp)
+                review_env["TMP"] = str(shared_temp)
+                review_env.pop("CODEX_API_KEY", None)
+                review_env.pop("OPENAI_API_KEY", None)
+                status_path = scratch / status_name
+                if exec_marker.exists():
+                    exec_marker.unlink()
+                trace_before = len(
+                    trace.read_text(encoding="utf-8").splitlines()
+                ) if trace.exists() else 0
+                requests_before = len(ProofHandler.authorization_headers)
+                pre_exec_before = len(ProofHandler.requests_before_exec)
+                result = run_with_runtime_link_denied(
+                    [
+                        sys.executable,
+                        str(helper_path),
+                        "--mode",
+                        "branch",
+                        "--base",
+                        "HEAD~1",
+                        "--codex-bin",
+                        str(wrapper),
+                        "--model",
+                        "proof-model",
+                        "--engine-timeout-seconds",
+                        "20",
+                        "--status-output",
+                        str(status_path),
+                        "--no-web-search",
+                    ],
+                    review_env,
+                )
+                require(result.returncode != 0, f"disposable {scenario} succeeded")
+                require(status_path.is_file(), f"{scenario} status was absent")
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                require(
+                    status.get("reviewer_exit_code") is not None,
+                    f"{scenario} fallback did not start",
+                )
+                invocations = [
+                    json.loads(line)
+                    for line in trace.read_text(encoding="utf-8").splitlines()[
+                        trace_before:
+                    ]
+                ]
+                require(
+                    sum(
+                        entry["args"][-2:] == ["login", "status"]
+                        for entry in invocations
+                    ) == expected_probe_count,
+                    f"{scenario} changed the expected login probe count",
+                )
+                require(
+                    any("exec" in entry["args"] for entry in invocations),
+                    f"{scenario} missed codex exec",
+                )
+                require(
+                    all(
+                        entry["probe_homes"] == 0 and entry["probe_auth"] == 0
+                        for entry in invocations
+                    ),
+                    f"{scenario} staged probe credentials",
+                )
+                require(
+                    not any(ProofHandler.requests_before_exec[pre_exec_before:]),
+                    f"{scenario} made an HTTP request before codex exec",
+                )
+                headers = ProofHandler.authorization_headers[requests_before:]
+                require(headers, f"{scenario} did not reach the endpoint")
+                require(
+                    all(
+                        header == f"Bearer {SYNTHETIC_FALLBACK_KEY}"
+                        for header in headers
+                    ),
+                    f"{scenario} changed the fallback credential",
+                )
+                diagnostic = result.stdout + result.stderr
+                require(
+                    SYNTHETIC_KEY not in diagnostic
+                    and SYNTHETIC_FALLBACK_KEY not in diagnostic,
+                    f"synthetic credential appeared in {scenario} diagnostics",
+                )
+                return result
+
             result = review(source_home, "status.json")
             require(auth_path.read_bytes() == auth_before, "source auth bytes changed")
             require(
                 not list(shared_temp.rglob("probe-codex-home/auth.json")),
                 "probe credential copy survived review cleanup",
+            )
+            fallback_token_command = scratch / "fallback-token.cmd"
+            fallback_token_command.write_text(
+                f"@echo off\r\necho {SYNTHETIC_FALLBACK_KEY}\r\n",
+                encoding="utf-8",
+            )
+            fallback_token_result = run(
+                [str(fallback_token_command)], repo, env,
+            )
+            require(
+                fallback_token_result.returncode == 0
+                and fallback_token_result.stdout.strip() == SYNTHETIC_FALLBACK_KEY,
+                "fallback token command failed",
+            )
+            fallback_config = "\n".join((
+                'model_provider = "review_api"',
+                'cli_auth_credentials_store = "file"',
+                'forced_login_method = "chatgpt"',
+                "",
+                "[model_providers.review_api]",
+                'name = "AI-1197 legacy fallback"',
+                'base_url = "https://api.openai.com/v1"',
+                'wire_api = "responses"',
+                "requires_openai_auth = false",
+                "",
+                "[model_providers.review_api.auth]",
+                f"command = {json.dumps(str(fallback_token_command))}",
+                "",
+            ))
+            (source_home / "config.toml").write_text(
+                fallback_config, encoding="utf-8",
+            )
+            system_requirements.write_text(
+                'allowed_login_methods = ["api", "chatgpt"]\n',
+                encoding="utf-8",
+            )
+            rewrite_review_api.write_text("enabled", encoding="utf-8")
+            try:
+                fallback_review(
+                    release_helper,
+                    source_home,
+                    "release-regular-fallback-status.json",
+                    "v0.12.0 regular file fallback",
+                    1,
+                )
+                fallback_review(
+                    helper,
+                    source_home,
+                    "candidate-regular-fallback-status.json",
+                    "candidate regular file fallback",
+                    0,
+                )
+            finally:
+                rewrite_review_api.unlink(missing_ok=True)
+            require(auth_path.read_bytes() == auth_before, "source auth bytes changed")
+            require(
+                not list(shared_temp.rglob("probe-codex-home/auth.json")),
+                "probe credential copy survived review cleanup",
+            )
+            mismatched_target_home = scratch / "mismatched-target-codex-home"
+            mismatched_target_home.mkdir()
+            mismatched_target_auth = mismatched_target_home / "auth.json"
+            mismatched_target_auth.write_bytes(auth_before)
+            mismatched_target_before = mismatched_target_auth.read_bytes()
+            mismatched_symlink_home = scratch / "mismatched-symlink-codex-home"
+            mismatched_symlink_home.mkdir()
+            (mismatched_symlink_home / "config.toml").write_text(
+                fallback_config, encoding="utf-8",
+            )
+            mismatched_symlink_auth = mismatched_symlink_home / "auth.json"
+            mismatched_symlink_auth.symlink_to(mismatched_target_auth)
+            rewrite_review_api.write_text("enabled", encoding="utf-8")
+            try:
+                fallback_review(
+                    release_helper,
+                    mismatched_symlink_home,
+                    "release-symlink-fallback-status.json",
+                    "v0.12.0 symlinked file fallback",
+                    1,
+                )
+                fallback_review(
+                    helper,
+                    mismatched_symlink_home,
+                    "candidate-symlink-fallback-status.json",
+                    "candidate symlinked file fallback",
+                    0,
+                )
+            finally:
+                rewrite_review_api.unlink(missing_ok=True)
+            require(
+                mismatched_symlink_auth.is_symlink(),
+                "mismatched auth symlink changed",
+            )
+            require(
+                mismatched_target_auth.read_bytes() == mismatched_target_before,
+                "mismatched symlink target changed",
             )
             symlink_target_home = scratch / "symlink-target-codex-home"
             symlink_target_home.mkdir()
@@ -405,9 +686,19 @@ def main() -> None:
             print("symlink_regular_fixture_probe_eligible=true")
             print("symlink_auth_unchanged=true")
             print("endpoint_received=true")
+            print("release_regular_fallback=true")
+            print("candidate_regular_fallback=true")
+            print("release_symlink_fallback=true")
+            print("candidate_symlink_fallback=true")
+            print("fallback_pre_exec_requests=0")
+            print("fallback_endpoint_credential_verified=true")
+            print("runtime_link_denial_applied=true")
+            print("mismatched_symlink_unchanged=true")
     finally:
         server.shutdown()
         server.server_close()
+        if system_requirements.exists():
+            system_requirements.unlink()
         if system_config.exists():
             system_config.unlink()
         if created_system_root and system_root.exists():
