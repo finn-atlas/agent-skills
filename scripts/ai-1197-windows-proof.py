@@ -174,11 +174,16 @@ def main() -> None:
         )
         require(SYNTHETIC_KEY not in missing_text, "synthetic key appeared in diagnostics")
 
-        requirements_path.write_text(
+        requirements_path.unlink()
+        system_config_path = Path(os.environ["ProgramData"]) / "OpenAI" / "Codex" / "config.toml"
+        require(not system_config_path.exists(), "hosted runner already has system Codex config")
+        system_config_path.write_text(
             "\n".join(
                 [
                     'model_provider = "gateway"',
-                    'allowed_model_providers = ["gateway"]',
+                    "",
+                    "[features]",
+                    "secret_auth_storage = false",
                     "",
                     "[model_providers.gateway]",
                     'name = "AI-1197 keyring gateway"',
@@ -196,9 +201,7 @@ def main() -> None:
         keyring_home.mkdir()
         keyring_config = keyring_home / "config.toml"
         keyring_config.write_text(
-            'cli_auth_credentials_store = "keyring"\n'
-            "[features]\n"
-            "secret_auth_storage = true\n",
+            'cli_auth_credentials_store = "keyring"\n',
             encoding="utf-8",
         )
         keyring_env = env.copy()
@@ -210,29 +213,29 @@ def main() -> None:
             keyring_env,
             input_text=SYNTHETIC_KEY,
         )
-        require(seeded.returncode == 0, "encrypted keyring login could not be seeded")
+        require(seeded.returncode == 0, "direct keyring login could not be seeded")
+        direct_status = run([codex, "login", "status"], repo, keyring_env)
+        require(direct_status.returncode == 0, "direct keyring login was unavailable")
         encrypted_status = run(
             [codex, "-c", "features.secret_auth_storage=true", "login", "status"],
             repo,
             keyring_env,
         )
-        require(encrypted_status.returncode == 0, "encrypted keyring login was unavailable")
-        keyring_config.write_text(
-            'cli_auth_credentials_store = "keyring"\n'
-            "[features]\n"
-            "secret_auth_storage = false\n",
-            encoding="utf-8",
+        encrypted_lines = [
+            line.strip()
+            for line in (encrypted_status.stdout + "\n" + encrypted_status.stderr).splitlines()
+            if line.strip()
+        ]
+        require(
+            encrypted_status.returncode == 1 and encrypted_lines == ["Not logged in"],
+            "encrypted keyring was not empty",
         )
-        direct_status = run([codex, "login", "status"], repo, keyring_env)
         direct_lines = [
             line.strip()
             for line in (direct_status.stdout + "\n" + direct_status.stderr).splitlines()
             if line.strip()
         ]
-        require(
-            direct_status.returncode == 1 and direct_lines == ["Not logged in"],
-            "direct keyring was not empty",
-        )
+        require(direct_lines != ["Not logged in"], "direct keyring account was not selected")
 
         release_source = run(
             [
@@ -303,6 +306,65 @@ def main() -> None:
         require(len(keyring_requests) >= 2, "keyring reviews did not reach the endpoint")
         require(all(valid for _path, valid in keyring_requests), "keyring account changed")
 
+        system_config_path.write_text(
+            "\n".join(
+                [
+                    'model_provider = "gateway"',
+                    "",
+                    "[features]",
+                    "secret_auth_storage = false",
+                    "",
+                    "[model_providers.gateway]",
+                    'name = "AI-1197 system provider"',
+                    f'base_url = "http://127.0.0.1:{port}/v1"',
+                    f'env_key = "{ENV_KEY}"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = true",
+                    "request_max_retries = 0",
+                    "stream_max_retries = 0",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        provider_home = scratch / "system-provider-codex-home"
+        provider_home.mkdir()
+        (provider_home / "config.toml").write_text(
+            'cli_auth_credentials_store = "file"\n',
+            encoding="utf-8",
+        )
+        provider_env = env.copy()
+        provider_env["CODEX_HOME"] = str(provider_home)
+        provider_env.pop("CODEX_API_KEY", None)
+        provider_env["OPENAI_API_KEY"] = SYNTHETIC_KEY
+        provider_login = run([codex, "login", "status"], repo, provider_env)
+        provider_login_lines = [
+            line.strip()
+            for line in (provider_login.stdout + "\n" + provider_login.stderr).splitlines()
+            if line.strip()
+        ]
+        require(
+            provider_login.returncode == 1 and provider_login_lines == ["Not logged in"],
+            "system-provider account storage was not empty",
+        )
+        provider_status_path = scratch / "system-provider-status.json"
+        requests_before_provider = len(ProofHandler.requests)
+        provider_result = run(
+            [*helper_command, "--status-output", str(provider_status_path)],
+            repo,
+            provider_env,
+        )
+        require(provider_result.returncode != 0, "disposable system-provider review unexpectedly succeeded")
+        require(provider_status_path.is_file(), "system-provider review status was absent")
+        provider_status = json.loads(provider_status_path.read_text(encoding="utf-8"))
+        require(isinstance(provider_status, dict), "system-provider review status was invalid")
+        require(provider_status.get("reviewer_exit_code") is not None, "system-provider reviewer did not launch")
+        provider_requests = ProofHandler.requests[requests_before_provider:]
+        require(provider_requests, "system provider did not reach the endpoint")
+        require(all(valid for _path, valid in provider_requests), "system provider changed the synthetic key")
+        provider_diagnostic = provider_result.stderr[-4000:]
+        require(SYNTHETIC_KEY not in provider_diagnostic, "synthetic key appeared in provider diagnostic")
+
         print(f"windows={sys.getwindowsversion().major}.{sys.getwindowsversion().minor}.{sys.getwindowsversion().build}")
         print(f"codex={version.stdout.strip()}")
         print("empty_account_storage=true")
@@ -315,6 +377,10 @@ def main() -> None:
         print(f"release_keyring_reviewer_exit={release_status['reviewer_exit_code']}")
         print(f"candidate_keyring_reviewer_exit={candidate_status['reviewer_exit_code']}")
         print("keyring_account_preserved=true")
+        print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
+        print("system_provider_empty_account=true")
+        print("system_provider_codex_api_key_unset=true")
+        print("system_provider_endpoint_received=true")
 
     server.shutdown()
     server.server_close()
