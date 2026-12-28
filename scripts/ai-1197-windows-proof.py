@@ -26,6 +26,8 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
     requests: list[tuple[str, bool]] = []
     request_methods: list[str] = []
     authorization_headers: list[str | None] = []
+    exec_marker: Path | None = None
+    requests_before_exec: list[bool] = []
 
     def do_POST(self) -> None:
         self.request_methods.append("POST")
@@ -33,6 +35,8 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
         self.rfile.read(length)
         authorization = self.headers.get("Authorization")
         self.authorization_headers.append(authorization)
+        if self.exec_marker is not None:
+            self.requests_before_exec.append(not self.exec_marker.exists())
         self.requests.append((
             self.path,
             authorization in {
@@ -52,6 +56,8 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
         self.request_methods.append("GET")
         authorization = self.headers.get("Authorization")
         self.authorization_headers.append(authorization)
+        if self.exec_marker is not None:
+            self.requests_before_exec.append(not self.exec_marker.exists())
         self.requests.append((self.path, authorization == f"Bearer {SYNTHETIC_PAT}"))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
         self.send_response(500)
@@ -162,6 +168,7 @@ def main() -> None:
         ]
 
         invocation_trace = scratch / "signed-out-invocations.jsonl"
+        keyring_exec_marker = scratch / "system-keyring-exec-started"
         wrapper_script = scratch / "codex-proof-wrapper.py"
         wrapper_script.write_text(
             "\n".join((
@@ -172,9 +179,12 @@ def main() -> None:
                 "import sys",
                 f"codex = {json.dumps(codex)}",
                 f"trace = Path({json.dumps(str(invocation_trace))})",
+                f"keyring_exec_marker = Path({json.dumps(str(keyring_exec_marker))})",
                 f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
                 "with trace.open('a', encoding='utf-8') as output:",
                 "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
+                "if 'exec' in sys.argv[1:]:",
+                "    keyring_exec_marker.write_text('started', encoding='utf-8')",
                 "environment = os.environ.copy()",
                 "if sys.argv[-2:] == ['login', 'status']:",
                 "    environment['CODEX_AUTHAPI_BASE_URL'] = authapi",
@@ -352,6 +362,57 @@ def main() -> None:
             ),
             "system keyring preflight invoked native login status",
         )
+        system_keyring_exec_status_path = scratch / "system-keyring-exec-status.json"
+        system_keyring_exec_command = list(helper_command)
+        system_keyring_exec_command[system_keyring_exec_command.index(codex)] = str(wrapper)
+        system_keyring_exec_command.extend([
+            "--status-output", str(system_keyring_exec_status_path),
+        ])
+        system_keyring_exec_invocations_before = len([
+            line for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ])
+        ProofHandler.exec_marker = keyring_exec_marker
+        ProofHandler.requests_before_exec.clear()
+        try:
+            system_keyring_exec = run(
+                system_keyring_exec_command, repo, system_keyring_env,
+            )
+        finally:
+            ProofHandler.exec_marker = None
+        require(
+            system_keyring_exec.returncode != 0,
+            "disposable system keyring review unexpectedly succeeded",
+        )
+        require(
+            system_keyring_exec_status_path.is_file(),
+            "system keyring reviewer status was absent",
+        )
+        system_keyring_exec_status = json.loads(
+            system_keyring_exec_status_path.read_text(encoding="utf-8")
+        )
+        require(
+            system_keyring_exec_status.get("reviewer_exit_code") is not None,
+            "system keyring reviewer did not launch",
+        )
+        system_keyring_exec_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ][system_keyring_exec_invocations_before:]
+        require(
+            any("exec" in invocation for invocation in system_keyring_exec_invocations),
+            "system keyring review did not reach codex exec",
+        )
+        require(
+            not any(
+                invocation[-2:] == ["login", "status"]
+                for invocation in system_keyring_exec_invocations
+            ),
+            "system keyring review invoked native login status",
+        )
+        require(
+            not any(ProofHandler.requests_before_exec),
+            "system keyring credential request occurred before codex exec",
+        )
         logged_out = run([codex, "logout"], repo, system_keyring_env)
         require(logged_out.returncode == 0, "system keyring cleanup failed")
         system_config_path.unlink()
@@ -426,18 +487,44 @@ def main() -> None:
         old_argv = sys.argv
         old_environment = os.environ.copy()
         original_prepare = helper_module["prepare_codex_runtime_auth"]
+        original_login_missing = helper_module["codex_subscription_login_missing"]
         reviewer_started = False
+        link_attempted = False
 
         def deny_runtime_link(repo_path: Path, runtime_home: Path) -> bool:
+            nonlocal link_attempted
+            link_attempted = True
             runtime_home.mkdir(parents=True, exist_ok=True)
             (runtime_home / "auth.json").write_text("occupied", encoding="utf-8")
             return original_prepare(repo_path, runtime_home)
 
-        def record_reviewer_start(*_args: object, **_kwargs: object) -> list[str]:
+        def record_fallback_start(
+            _args: object,
+            _repo: Path,
+            _review_root: Path,
+            _runtime_root: Path,
+            _schema_path: Path,
+            output_path: Path,
+            _model: str,
+            **kwargs: object,
+        ) -> list[str]:
             nonlocal reviewer_started
             reviewer_started = True
-            raise RuntimeError("reviewer started after link failure")
+            auth_config = kwargs.get("auth_config")
+            require(
+                isinstance(auth_config, list)
+                and 'model_provider="review_api"' in auth_config,
+                "missing-login proof did not select the configured fallback",
+            )
+            script = (
+                "from pathlib import Path; "
+                f"Path({str(output_path)!r}).write_text('clean', encoding='utf-8')"
+            )
+            return [sys.executable, "-c", script]
 
+        requirements_path.write_text(
+            'allowed_login_methods = ["api"]\n', encoding="utf-8",
+        )
         try:
             os.environ.clear()
             os.environ.update(link_env)
@@ -446,7 +533,36 @@ def main() -> None:
             )
             require(fallback is not None, "configured link-failure fallback was unavailable")
             helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = deny_runtime_link
-            helper_module["run_codex"].__globals__["codex_command"] = record_reviewer_start
+            helper_module["run_codex"].__globals__["codex_command"] = record_fallback_start
+            sys.argv = [
+                str(helper), "--mode", "branch", "--base", "HEAD~1",
+                "--codex-bin", codex, "--model", "proof-model",
+                "--engine-timeout-seconds", "20", "--no-web-search",
+            ]
+            reviewer = helper_module["reviewer_args"](helper_module["parse_args"]())[0]
+            fallback_output = helper_module["run_codex"](
+                reviewer, repo, "missing login fallback proof",
+            )
+            require(fallback_output == "clean", "configured fallback did not start")
+        finally:
+            helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = original_prepare
+            sys.argv = old_argv
+            os.environ.clear()
+            os.environ.update(old_environment)
+        require(reviewer_started, "configured fallback reviewer did not start")
+        require(not link_attempted, "missing-login fallback required a credential link")
+        requirements_path.unlink()
+
+        reviewer_started = False
+        link_attempted = False
+        try:
+            os.environ.clear()
+            os.environ.update(link_env)
+            helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = deny_runtime_link
+            helper_module["run_codex"].__globals__["codex_subscription_login_missing"] = (
+                lambda *_args, **_kwargs: False
+            )
+            helper_module["run_codex"].__globals__["codex_command"] = record_fallback_start
             sys.argv = [
                 str(helper), "--mode", "branch", "--base", "HEAD~1",
                 "--codex-bin", codex, "--model", "proof-model",
@@ -464,9 +580,11 @@ def main() -> None:
                 raise RuntimeError("credential-link failure did not stop review")
         finally:
             helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = original_prepare
+            helper_module["run_codex"].__globals__["codex_subscription_login_missing"] = original_login_missing
             sys.argv = old_argv
             os.environ.clear()
             os.environ.update(old_environment)
+        require(link_attempted, "selected file route did not attempt the credential link")
         require(not reviewer_started, "credential-link failure changed the selected route")
 
         requirements_path.write_text(
@@ -704,6 +822,7 @@ def main() -> None:
             "\n".join(
                 [
                     'model_provider = "openai"',
+                    'cli_auth_credentials_store = "keyring"',
                     f'openai_base_url = "http://127.0.0.1:{port}/v1"',
                     "",
                     "[features]",
@@ -867,8 +986,12 @@ def main() -> None:
         print("system_keyring_auth_file_absent=true")
         print("system_keyring_preflight_http_requests=0")
         print("system_keyring_login_status_invocations=0")
+        print(f"system_keyring_exec_reviewer_exit={system_keyring_exec_status['reviewer_exit_code']}")
+        print("system_keyring_codex_exec_reached=true")
+        print("system_keyring_requests_before_exec=0")
         print(f"api_override_reviewer_exit={api_status['reviewer_exit_code']}")
         print("api_override_endpoint_received=true")
+        print("missing_login_fallback_before_link=true")
         print("credential_link_failure_preserved_route=true")
         print("empty_account_storage=true")
         print("managed_mixed_case_env_key=true")
@@ -885,6 +1008,7 @@ def main() -> None:
         print(f"candidate_file_reviewer_exit={candidate_file_status['reviewer_exit_code']}")
         print("managed_auto_release_file_account=true")
         print("managed_auto_candidate_file_account=true")
+        print("current_requirements_override_legacy_store=true")
         print("managed_auto_file_record_preserved=true")
         print("managed_auto_keyring_record_preserved=true")
         print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
