@@ -383,6 +383,19 @@ def main() -> None:
             system_keyring_exec.returncode != 0,
             "disposable system keyring review unexpectedly succeeded",
         )
+        if not system_keyring_exec_status_path.is_file():
+            diagnostic = "\n".join((
+                system_keyring_exec.stdout,
+                system_keyring_exec.stderr,
+            ))[-8000:]
+            require(
+                SYNTHETIC_PAT not in diagnostic,
+                "synthetic key appeared in system keyring diagnostic",
+            )
+            print(
+                "system_keyring_missing_status_diagnostic="
+                + diagnostic.replace(str(scratch), "<scratch>")
+            )
         require(
             system_keyring_exec_status_path.is_file(),
             "system keyring reviewer status was absent",

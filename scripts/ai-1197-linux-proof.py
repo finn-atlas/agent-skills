@@ -289,6 +289,14 @@ def main() -> None:
                 api_env,
             )
             api_policy_requests = ProofHandler.requests[requests_before_api_policy:]
+            print(f"managed_api_policy_request_count={len(api_policy_requests)}")
+            for label, result in (
+                ("release_api_policy", release_api_result),
+                ("candidate_api_policy", candidate_api_result),
+            ):
+                diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
+                require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in API policy diagnostic")
+                print(f"{label}_stderr=" + diagnostic)
             require(
                 len(api_policy_requests) >= 2,
                 "managed API policy reviews did not reach the endpoint",
@@ -313,13 +321,6 @@ def main() -> None:
             print("managed_api_key_endpoint_received=true")
             for label, result in (("release", release_result), ("candidate", candidate_result)):
                 diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
-                print(f"{label}_stderr=" + diagnostic)
-            for label, result in (
-                ("release_api_policy", release_api_result),
-                ("candidate_api_policy", candidate_api_result),
-            ):
-                diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
-                require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in API policy diagnostic")
                 print(f"{label}_stderr=" + diagnostic)
     finally:
         server.shutdown()
