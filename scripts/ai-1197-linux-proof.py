@@ -260,14 +260,23 @@ def main() -> None:
                 removed.returncode == 0 and not requirements_path.exists(),
                 "provider requirements could not be removed",
             )
-            legacy_api_config = 'forced_login_method = "api"\n'
-            written = run(
-                ["sudo", "tee", str(legacy_path)],
+            removed = run(
+                ["sudo", "rm", "--", str(legacy_path)],
                 ROOT,
                 os.environ.copy(),
-                input_text=legacy_api_config,
             )
-            require(written.returncode == 0, "legacy API policy could not be written")
+            require(
+                removed.returncode == 0 and not legacy_path.exists(),
+                "legacy provider config could not be removed",
+            )
+            managed_api_config = 'allowed_login_methods = ["api"]\n'
+            written = run(
+                ["sudo", "tee", str(requirements_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=managed_api_config,
+            )
+            require(written.returncode == 0, "managed API policy could not be written")
             (codex_home / "config.toml").write_text(
                 'cli_auth_credentials_store = "file"\n'
                 'forced_login_method = "chatgpt"\n'
@@ -317,7 +326,7 @@ def main() -> None:
             print("legacy_openai_provider_ignored=true")
             print(f"release_api_policy_reviewer_exit={release_api_status['reviewer_exit_code']}")
             print(f"candidate_api_policy_reviewer_exit={candidate_api_status['reviewer_exit_code']}")
-            print("legacy_api_policy_overrides_operator_chatgpt=true")
+            print("managed_api_policy_overrides_operator_chatgpt=true")
             print("managed_api_key_endpoint_received=true")
             for label, result in (("release", release_result), ("candidate", candidate_result)):
                 diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
