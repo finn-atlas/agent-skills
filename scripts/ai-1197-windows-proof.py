@@ -473,6 +473,56 @@ def main() -> None:
         )
         system_config_path.unlink()
 
+        requirements_path.write_text(
+            'allowed_login_methods = ["api"]\n', encoding="utf-8",
+        )
+        managed_api_home = scratch / "managed-api-codex-home"
+        managed_api_home.mkdir()
+        (managed_api_home / "config.toml").write_text(
+            'cli_auth_credentials_store = "file"\n'
+            'forced_login_method = "chatgpt"\n'
+            f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
+            encoding="utf-8",
+        )
+        managed_api_env = signed_out_env.copy()
+        managed_api_env["CODEX_HOME"] = str(managed_api_home)
+        managed_api_env["CODEX_API_KEY"] = SYNTHETIC_API_KEY
+        managed_api_status_path = scratch / "managed-api-status.json"
+        managed_api_requests_before = len(ProofHandler.requests)
+        managed_api_methods_before = len(ProofHandler.request_methods)
+        managed_api_result = run(
+            [*helper_command, "--status-output", str(managed_api_status_path)],
+            repo,
+            managed_api_env,
+        )
+        require(
+            managed_api_result.returncode != 0,
+            "disposable managed API review unexpectedly succeeded",
+        )
+        require(managed_api_status_path.is_file(), "managed API review status was absent")
+        managed_api_status = json.loads(managed_api_status_path.read_text(encoding="utf-8"))
+        require(
+            managed_api_status.get("reviewer_exit_code") is not None,
+            "managed API reviewer did not launch",
+        )
+        managed_api_requests = ProofHandler.requests[managed_api_requests_before:]
+        managed_api_methods = ProofHandler.request_methods[managed_api_methods_before:]
+        require(managed_api_requests, "managed API reviewer did not reach the endpoint")
+        require(
+            any(
+                method == "POST" and valid
+                for method, (_path, valid) in zip(
+                    managed_api_methods, managed_api_requests, strict=True,
+                )
+            ),
+            "managed API policy did not use the synthetic key",
+        )
+        require(
+            SYNTHETIC_API_KEY not in managed_api_result.stdout + managed_api_result.stderr,
+            "synthetic managed API key appeared in diagnostics",
+        )
+        requirements_path.unlink()
+
         link_home = scratch / "link-codex-home"
         link_home.mkdir()
         (link_home / "auth.json").write_text(
@@ -1004,6 +1054,9 @@ def main() -> None:
         print("system_keyring_requests_before_exec=0")
         print(f"api_override_reviewer_exit={api_status['reviewer_exit_code']}")
         print("api_override_endpoint_received=true")
+        print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")
+        print("managed_api_overrides_operator_chatgpt=true")
+        print("managed_api_endpoint_received=true")
         print("missing_login_fallback_before_link=true")
         print("credential_link_failure_preserved_route=true")
         print("empty_account_storage=true")

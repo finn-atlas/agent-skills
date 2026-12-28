@@ -251,70 +251,6 @@ def main() -> None:
             require(len(requests) >= 2, "required-provider reviews did not reach the endpoint")
             require(all(valid for _path, valid in requests), "required provider changed the synthetic key")
 
-            removed = run(
-                ["sudo", "rm", "--", str(requirements_path)],
-                ROOT,
-                os.environ.copy(),
-            )
-            require(
-                removed.returncode == 0 and not requirements_path.exists(),
-                "provider requirements could not be removed",
-            )
-            removed = run(
-                ["sudo", "rm", "--", str(legacy_path)],
-                ROOT,
-                os.environ.copy(),
-            )
-            require(
-                removed.returncode == 0 and not legacy_path.exists(),
-                "legacy provider config could not be removed",
-            )
-            managed_api_config = 'allowed_login_methods = ["api"]\n'
-            written = run(
-                ["sudo", "tee", str(requirements_path)],
-                ROOT,
-                os.environ.copy(),
-                input_text=managed_api_config,
-            )
-            require(written.returncode == 0, "managed API policy could not be written")
-            (codex_home / "config.toml").write_text(
-                'cli_auth_credentials_store = "file"\n'
-                'forced_login_method = "chatgpt"\n'
-                f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
-                encoding="utf-8",
-            )
-            api_env = env.copy()
-            api_env.pop("OPENAI_API_KEY", None)
-            api_env["CODEX_API_KEY"] = SYNTHETIC_KEY
-            requests_before_api_policy = len(ProofHandler.requests)
-            release_api_status, release_api_result = review(
-                release_helper,
-                scratch / "release-api-policy-status.json",
-                api_env,
-            )
-            candidate_api_status, candidate_api_result = review(
-                helper,
-                scratch / "candidate-api-policy-status.json",
-                api_env,
-            )
-            api_policy_requests = ProofHandler.requests[requests_before_api_policy:]
-            print(f"managed_api_policy_request_count={len(api_policy_requests)}")
-            for label, result in (
-                ("release_api_policy", release_api_result),
-                ("candidate_api_policy", candidate_api_result),
-            ):
-                diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
-                require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in API policy diagnostic")
-                print(f"{label}_stderr=" + diagnostic)
-            require(
-                len(api_policy_requests) >= 2,
-                "managed API policy reviews did not reach the endpoint",
-            )
-            require(
-                all(valid for _path, valid in api_policy_requests),
-                "managed API policy changed the synthetic key",
-            )
-
             print(f"linux={platform.platform()}")
             print(f"codex={version.stdout.strip()}")
             print(f"release_commit={RELEASE_COMMIT}")
@@ -324,10 +260,6 @@ def main() -> None:
             print("codex_api_key_unset=true")
             print("required_provider_precedence=true")
             print("legacy_openai_provider_ignored=true")
-            print(f"release_api_policy_reviewer_exit={release_api_status['reviewer_exit_code']}")
-            print(f"candidate_api_policy_reviewer_exit={candidate_api_status['reviewer_exit_code']}")
-            print("managed_api_policy_overrides_operator_chatgpt=true")
-            print("managed_api_key_endpoint_received=true")
             for label, result in (("release", release_result), ("candidate", candidate_result)):
                 diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
                 print(f"{label}_stderr=" + diagnostic)
