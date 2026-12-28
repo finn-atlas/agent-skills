@@ -1640,8 +1640,7 @@ def main() -> None:
         )
         excluded_api_home = scratch / "excluded-api-codex-home"
         excluded_api_home.mkdir()
-        (excluded_api_home / "config.toml").write_text(
-            "\n".join((
+        excluded_api_config = "\n".join((
                 'model_provider = "review_api"',
                 'cli_auth_credentials_store = "file"',
                 'forced_login_method = "chatgpt"',
@@ -1655,7 +1654,9 @@ def main() -> None:
                 "[model_providers.review_api.auth]",
                 f"command = {json.dumps(str(fallback_token_command))}",
                 "",
-            )),
+            ))
+        (excluded_api_home / "config.toml").write_text(
+            excluded_api_config,
             encoding="utf-8",
         )
         excluded_api_env = signed_out_env.copy()
@@ -1750,6 +1751,7 @@ def main() -> None:
             scenario: str,
             *,
             expect_fallback: bool,
+            expected_login_status_count: int = 1,
         ) -> subprocess.CompletedProcess[str]:
             if keyring_exec_marker.exists():
                 keyring_exec_marker.unlink()
@@ -1786,7 +1788,8 @@ def main() -> None:
                 for line in invocation_trace.read_text(encoding="utf-8").splitlines()[trace_before:]
             ]
             require(
-                sum(invocation[-2:] == ["login", "status"] for invocation in invocations) == 1,
+                sum(invocation[-2:] == ["login", "status"] for invocation in invocations)
+                == expected_login_status_count,
                 f"{scenario} changed the bounded login probe",
             )
             diagnostic = result.stdout + result.stderr
@@ -1857,6 +1860,56 @@ def main() -> None:
             excluded_auth_path.read_bytes() == excluded_auth_before,
             "excluded file API login changed",
         )
+        requirements_path.write_text(
+            'cli_auth_credentials_store = "auto"\n'
+            'allowed_login_methods = ["chatgpt"]\n',
+            encoding="utf-8",
+        )
+        (excluded_api_home / "config.toml").write_text(
+            excluded_api_config.replace(
+                'cli_auth_credentials_store = "file"',
+                'cli_auth_credentials_store = "auto"',
+            ),
+            encoding="utf-8",
+        )
+        managed_auto_status_requests = len(ProofHandler.requests)
+        managed_auto_native_status = run(
+            [codex, "login", "status"], repo, excluded_api_env,
+        )
+        require(
+            managed_auto_native_status.returncode == 1,
+            "managed-auto native status unexpectedly found an eligible login",
+        )
+        require(
+            len(ProofHandler.requests) == managed_auto_status_requests,
+            "managed-auto native status made an HTTP request",
+        )
+        rewrite_review_api.write_text("enabled", encoding="utf-8")
+        try:
+            policy_excluded_fallback_review(
+                release_helper,
+                scratch / "release-managed-auto-fallback-status.json",
+                "v0.12.0 managed-auto excluded API fallback",
+                expect_fallback=True,
+            )
+            policy_excluded_fallback_review(
+                helper,
+                scratch / "candidate-managed-auto-fallback-status.json",
+                "candidate managed-auto excluded API fallback",
+                expect_fallback=True,
+                expected_login_status_count=0,
+            )
+        finally:
+            rewrite_review_api.unlink(missing_ok=True)
+        require(
+            excluded_auth_path.read_bytes() == excluded_auth_before,
+            "managed-auto excluded file API login changed",
+        )
+        print("managed_auto_release_fallback=true", flush=True)
+        print("managed_auto_candidate_fallback=true", flush=True)
+        print("managed_auto_candidate_login_probe_count=0", flush=True)
+        print("managed_auto_fallback_auth_bytes_unchanged=true", flush=True)
+        print("managed_auto_windows_link_denied=true", flush=True)
         requirements_path.unlink()
         system_config_path.write_text(
             "\n".join(

@@ -502,6 +502,112 @@ def main() -> None:
                 )
                 return result
 
+            def native_policy_diagnostic_review(
+                codex_home: Path,
+                status_name: str,
+                scenario: str,
+                expected_markers: tuple[str, ...],
+            ) -> str:
+                review_env = env.copy()
+                review_env["CODEX_HOME"] = str(codex_home)
+                review_env["TEMP"] = str(shared_temp)
+                review_env["TMP"] = str(shared_temp)
+                review_env.pop("CODEX_API_KEY", None)
+                review_env.pop("OPENAI_API_KEY", None)
+                status_path = scratch / status_name
+                if exec_marker.exists():
+                    exec_marker.unlink()
+                trace_before = len(
+                    trace.read_text(encoding="utf-8").splitlines()
+                ) if trace.exists() else 0
+                requests_before = len(ProofHandler.authorization_headers)
+                result = run(
+                    [
+                        sys.executable,
+                        str(helper),
+                        "--mode",
+                        "branch",
+                        "--base",
+                        "HEAD~1",
+                        "--codex-bin",
+                        str(wrapper),
+                        "--model",
+                        "proof-model",
+                        "--engine-timeout-seconds",
+                        "20",
+                        "--status-output",
+                        str(status_path),
+                        "--no-web-search",
+                    ],
+                    repo,
+                    review_env,
+                )
+                require(result.returncode != 0, f"disposable {scenario} succeeded")
+                require(status_path.is_file(), f"{scenario} status was absent")
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                require(
+                    status.get("reviewer_exit_code") is not None,
+                    f"{scenario} did not start native Codex",
+                )
+                invocations = [
+                    json.loads(line)
+                    for line in trace.read_text(encoding="utf-8").splitlines()[
+                        trace_before:
+                    ]
+                ]
+                require(
+                    not any(
+                        entry["args"][-2:] == ["login", "status"]
+                        for entry in invocations
+                    ),
+                    f"{scenario} ran the credential-bearing login probe",
+                )
+                exec_invocations = [
+                    entry for entry in invocations if "exec" in entry["args"]
+                ]
+                require(
+                    len(exec_invocations) == 1,
+                    f"{scenario} selected the configured fallback",
+                )
+                require(
+                    not any(
+                        "model_provider=\"review_api\"" in argument
+                        or "model_provider=review_api" in argument
+                        for entry in exec_invocations
+                        for argument in entry["args"]
+                    ),
+                    f"{scenario} projected the configured fallback",
+                )
+                require(
+                    all(
+                        entry["probe_homes"] == 0 and entry["probe_auth"] == 0
+                        for entry in invocations
+                    ),
+                    f"{scenario} staged probe credentials",
+                )
+                require(
+                    len(ProofHandler.authorization_headers) == requests_before,
+                    f"{scenario} reached an inference endpoint",
+                )
+                diagnostic = (
+                    result.stdout
+                    + "\n"
+                    + result.stderr
+                    + "\n"
+                    + json.dumps(status, sort_keys=True)
+                )
+                diagnostic_lower = diagnostic.lower()
+                require(
+                    any(marker in diagnostic_lower for marker in expected_markers),
+                    f"{scenario} did not surface the native diagnostic",
+                )
+                require(
+                    SYNTHETIC_KEY not in diagnostic
+                    and SYNTHETIC_FALLBACK_KEY not in diagnostic,
+                    f"synthetic credential appeared in {scenario} diagnostics",
+                )
+                return diagnostic
+
             result = review(source_home, "status.json")
             require(auth_path.read_bytes() == auth_before, "source auth bytes changed")
             require(
@@ -616,6 +722,70 @@ def main() -> None:
                 system_config_without_forced_login,
                 encoding="utf-8",
             )
+            workspace_home = scratch / "workspace-conflict-codex-home"
+            workspace_home.mkdir()
+            workspace_auth = workspace_home / "auth.json"
+            workspace_auth.write_bytes(auth_before)
+            workspace_auth_before = workspace_auth.read_bytes()
+            (workspace_home / "config.toml").write_text(
+                fallback_config.replace(
+                    'forced_login_method = "chatgpt"',
+                    'forced_login_method = "chatgpt"\n'
+                    'forced_chatgpt_workspace_id = "operator-workspace"',
+                ),
+                encoding="utf-8",
+            )
+            system_requirements.write_text(
+                'allowed_login_methods = ["chatgpt"]\n'
+                'allowed_chatgpt_workspaces = ["managed-workspace"]\n',
+                encoding="utf-8",
+            )
+            rewrite_review_api.write_text("enabled", encoding="utf-8")
+            try:
+                workspace_diagnostic = native_policy_diagnostic_review(
+                    workspace_home,
+                    "workspace-conflict-status.json",
+                    "workspace-conflict native policy",
+                    ("workspace",),
+                )
+            finally:
+                rewrite_review_api.unlink(missing_ok=True)
+            require(
+                workspace_auth.read_bytes() == workspace_auth_before,
+                "workspace-conflict auth bytes changed",
+            )
+            non_utf8_home = scratch / "non-utf8-codex-home"
+            non_utf8_home.mkdir()
+            non_utf8_auth = non_utf8_home / "auth.json"
+            non_utf8_auth.write_bytes(
+                json.dumps({
+                    "auth_mode": "apikey",
+                    "OPENAI_API_KEY": SYNTHETIC_KEY,
+                }).encode("utf-16")
+            )
+            non_utf8_auth_before = non_utf8_auth.read_bytes()
+            (non_utf8_home / "config.toml").write_text(
+                fallback_config,
+                encoding="utf-8",
+            )
+            system_requirements.write_text(
+                'allowed_login_methods = ["chatgpt"]\n',
+                encoding="utf-8",
+            )
+            rewrite_review_api.write_text("enabled", encoding="utf-8")
+            try:
+                non_utf8_diagnostic = native_policy_diagnostic_review(
+                    non_utf8_home,
+                    "non-utf8-status.json",
+                    "non-UTF-8 native auth",
+                    ("auth.json", "utf-8", "utf8", "expected value"),
+                )
+            finally:
+                rewrite_review_api.unlink(missing_ok=True)
+            require(
+                non_utf8_auth.read_bytes() == non_utf8_auth_before,
+                "non-UTF-8 auth bytes changed",
+            )
             symlink_target_home = scratch / "symlink-target-codex-home"
             symlink_target_home.mkdir()
             icacls(symlink_target_home, base_env, "/inheritance:r")
@@ -707,6 +877,16 @@ def main() -> None:
             print("fallback_endpoint_credential_verified=true")
             print("runtime_link_denial_applied=true")
             print("mismatched_symlink_unchanged=true")
+            print("workspace_conflict_native_diagnostic=true")
+            print("workspace_conflict_fallback_selected=false")
+            print("workspace_conflict_auth_bytes_unchanged=true")
+            print("non_utf8_native_diagnostic=true")
+            print("non_utf8_fallback_selected=false")
+            print("non_utf8_auth_bytes_unchanged=true")
+            print(
+                "policy_diagnostic_bytes="
+                + str(len(workspace_diagnostic) + len(non_utf8_diagnostic))
+            )
     finally:
         server.shutdown()
         server.server_close()
