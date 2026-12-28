@@ -454,6 +454,159 @@ def main() -> None:
         require(logged_out.returncode == 0, "system keyring cleanup failed")
         system_config_path.unlink()
 
+        project_root = scratch / "trusted-project"
+        project_root.mkdir()
+        (project_root / ".ai1197-root").write_text("", encoding="utf-8")
+        project_config_dir = project_root / ".codex"
+        project_config_dir.mkdir()
+        (project_config_dir / "config.toml").write_text(
+            'cli_auth_credentials_store = "keyring"\n', encoding="utf-8",
+        )
+        project_repo = project_root / "repo"
+        project_repo.mkdir()
+        project_keyring_home = scratch / "project-keyring-codex-home"
+        project_keyring_home.mkdir()
+        (project_keyring_home / "config.toml").write_text(
+            'project_root_markers = [".ai1197-root"]\n'
+            f'openai_base_url = "http://127.0.0.1:{port}/v1"\n'
+            "[features]\n"
+            "secret_auth_storage = false\n"
+            f"[projects.{json.dumps(str(project_root.resolve()))}]\n"
+            'trust_level = "trusted"\n',
+            encoding="utf-8",
+        )
+        project_keyring_env = signed_out_env.copy()
+        project_keyring_env.update({
+            "CODEX_HOME": str(project_keyring_home),
+            "CODEX_AUTHAPI_BASE_URL": f"http://127.0.0.1:{port}",
+            "OPENAI_API_KEY": SYNTHETIC_KEY,
+            "TEMP": str(project_root),
+            "TMP": str(project_root),
+            "TMPDIR": str(project_root),
+        })
+        for command in (
+            ["git", "init", "-b", "main"],
+            ["git", "config", "user.name", "AI-1197 Proof"],
+            ["git", "config", "user.email", "proof@invalid.example"],
+        ):
+            result = run(command, project_repo, project_keyring_env)
+            require(result.returncode == 0, "trusted project Git setup failed")
+        (project_repo / "proof.txt").write_text("before\n", encoding="utf-8")
+        require(
+            run(["git", "add", "proof.txt"], project_repo, project_keyring_env).returncode == 0,
+            "trusted project Git add failed",
+        )
+        require(
+            run(["git", "commit", "-m", "before"], project_repo, project_keyring_env).returncode == 0,
+            "trusted project first commit failed",
+        )
+        (project_repo / "proof.txt").write_text("after\n", encoding="utf-8")
+        require(
+            run(["git", "add", "proof.txt"], project_repo, project_keyring_env).returncode == 0,
+            "trusted project second Git add failed",
+        )
+        require(
+            run(["git", "commit", "-m", "after"], project_repo, project_keyring_env).returncode == 0,
+            "trusted project second commit failed",
+        )
+        seeded_project_keyring = run(
+            [
+                codex,
+                "-c",
+                'cli_auth_credentials_store="keyring"',
+                "login",
+                "--with-api-key",
+            ],
+            project_root,
+            project_keyring_env,
+            input_text=SYNTHETIC_PAT,
+        )
+        require(
+            seeded_project_keyring.returncode == 0,
+            "trusted project keyring account could not be seeded",
+        )
+        require(
+            not (project_keyring_home / "auth.json").exists(),
+            "trusted project keyring proof created file auth",
+        )
+        project_keyring_status = run(
+            [codex, "login", "status"], project_root, project_keyring_env,
+        )
+        require(
+            project_keyring_status.returncode == 0,
+            "trusted project did not select the keyring account",
+        )
+        if keyring_exec_marker.exists():
+            keyring_exec_marker.unlink()
+        project_status_path = scratch / "project-keyring-status.json"
+        project_command = list(helper_command)
+        project_command[project_command.index(codex)] = str(wrapper)
+        project_command.extend(["--status-output", str(project_status_path)])
+        project_trace_before = len(
+            invocation_trace.read_text(encoding="utf-8").splitlines()
+        )
+        ProofHandler.exec_marker = keyring_exec_marker
+        ProofHandler.requests_before_exec.clear()
+        try:
+            project_result = run(
+                project_command, project_repo, project_keyring_env,
+            )
+        finally:
+            ProofHandler.exec_marker = None
+        require(
+            project_result.returncode != 0,
+            "trusted project disposable review unexpectedly succeeded",
+        )
+        require(
+            project_status_path.is_file(),
+            "trusted project reviewer status was absent",
+        )
+        project_status = json.loads(
+            project_status_path.read_text(encoding="utf-8")
+        )
+        require(
+            project_status.get("reviewer_exit_code") is not None,
+            "trusted project reviewer did not launch",
+        )
+        project_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ][project_trace_before:]
+        require(
+            sum(
+                invocation[-2:] == ["login", "status"]
+                for invocation in project_invocations
+            ) == 1,
+            "trusted project changed the bounded login probe",
+        )
+        require(
+            any("exec" in invocation for invocation in project_invocations),
+            "trusted project review did not reach codex exec",
+        )
+        require(
+            not any(ProofHandler.requests_before_exec),
+            "trusted project keyring made an authenticated request before codex exec",
+        )
+        project_diagnostic = project_result.stdout + project_result.stderr
+        require(
+            SYNTHETIC_PAT not in project_diagnostic,
+            "trusted project keyring credential appeared in diagnostics",
+        )
+        project_logged_out = run(
+            [
+                codex,
+                "-c",
+                'cli_auth_credentials_store="keyring"',
+                "logout",
+            ],
+            project_root,
+            project_keyring_env,
+        )
+        require(
+            project_logged_out.returncode == 0,
+            "trusted project keyring cleanup failed",
+        )
+
         system_config_path.write_text(
             'forced_login_method = "chatgpt"\n'
             f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
@@ -1412,6 +1565,10 @@ def main() -> None:
         print(f"system_keyring_exec_reviewer_exit={system_keyring_exec_status['reviewer_exit_code']}")
         print("system_keyring_codex_exec_reached=true")
         print("system_keyring_requests_before_exec=0")
+        print("trusted_project_keyring_auth_file_absent=true")
+        print("trusted_project_keyring_login_probe_count=1")
+        print("trusted_project_keyring_codex_exec_reached=true")
+        print("trusted_project_keyring_requests_before_exec=0")
         print(f"api_override_reviewer_exit={api_status['reviewer_exit_code']}")
         print("api_override_endpoint_received=true")
         print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")

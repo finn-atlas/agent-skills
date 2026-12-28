@@ -539,6 +539,14 @@ def main() -> None:
             (source_home / "config.toml").write_text(
                 fallback_config, encoding="utf-8",
             )
+            system_config_without_forced_login = system_config.read_text(
+                encoding="utf-8",
+            )
+            system_config.write_text(
+                'forced_login_method = "api"\n'
+                + system_config_without_forced_login,
+                encoding="utf-8",
+            )
             system_requirements.write_text(
                 'allowed_login_methods = ["api", "chatgpt"]\n',
                 encoding="utf-8",
@@ -603,6 +611,10 @@ def main() -> None:
             require(
                 mismatched_target_auth.read_bytes() == mismatched_target_before,
                 "mismatched symlink target changed",
+            )
+            system_config.write_text(
+                system_config_without_forced_login,
+                encoding="utf-8",
             )
             symlink_target_home = scratch / "symlink-target-codex-home"
             symlink_target_home.mkdir()
@@ -690,6 +702,7 @@ def main() -> None:
             print("candidate_regular_fallback=true")
             print("release_symlink_fallback=true")
             print("candidate_symlink_fallback=true")
+            print("ordinary_system_api_default_overridden=true")
             print("fallback_pre_exec_requests=0")
             print("fallback_endpoint_credential_verified=true")
             print("runtime_link_denial_applied=true")
