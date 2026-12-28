@@ -1609,8 +1609,8 @@ def main() -> None:
             "v0.12.0 managed-auto account changed",
         )
         require(
-            all(header == expected_file_header for header in candidate_file_headers),
-            "candidate managed-auto account changed",
+            all(header == f"Bearer {SYNTHETIC_KEY}" for header in candidate_file_headers),
+            "candidate managed-auto account did not preserve native keyring selection",
         )
         require((file_home / "auth.json").read_bytes() == file_auth_before, "file account record changed")
         require(
@@ -2025,7 +2025,7 @@ def main() -> None:
         print(f"release_file_reviewer_exit={release_file_status['reviewer_exit_code']}")
         print(f"candidate_file_reviewer_exit={candidate_file_status['reviewer_exit_code']}")
         print("managed_auto_release_file_account=true")
-        print("managed_auto_candidate_file_account=true")
+        print("managed_auto_candidate_native_keyring_account=true")
         print("current_requirements_override_legacy_store=true")
         print("managed_auto_file_record_preserved=true")
         print("managed_auto_keyring_record_preserved=true")
