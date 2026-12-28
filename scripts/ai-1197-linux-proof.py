@@ -203,6 +203,16 @@ def main() -> None:
                     env,
                 )
                 require(result.returncode != 0, "disposable legacy-provider review unexpectedly succeeded")
+                if not status_path.is_file():
+                    diagnostic = "\n".join((result.stdout, result.stderr))[-4000:]
+                    require(
+                        SYNTHETIC_KEY not in diagnostic,
+                        "synthetic key appeared in missing-status diagnostic",
+                    )
+                    print(
+                        "missing_status_diagnostic="
+                        + diagnostic.replace(str(scratch), "<scratch>")
+                    )
                 require(status_path.is_file(), "legacy-provider review status was absent")
                 status = json.loads(status_path.read_text(encoding="utf-8"))
                 require(isinstance(status, dict), "legacy-provider review status was invalid")

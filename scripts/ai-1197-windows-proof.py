@@ -334,18 +334,11 @@ def main() -> None:
             "\n".join(
                 [
                     'model_provider = "openai"',
+                    f'openai_base_url = "http://127.0.0.1:{port}/v1"',
                     'cli_auth_credentials_store = "keyring"',
                     "",
                     "[features]",
                     "secret_auth_storage = true",
-                    "",
-                    "[model_providers.openai]",
-                    'name = "AI-1197 file provider"',
-                    f'base_url = "http://127.0.0.1:{port}/v1"',
-                    'wire_api = "responses"',
-                    "requires_openai_auth = true",
-                    "request_max_retries = 0",
-                    "stream_max_retries = 0",
                     "",
                 ]
             ),
