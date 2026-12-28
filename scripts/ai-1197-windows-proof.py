@@ -106,7 +106,8 @@ def main() -> None:
         require(run(["git", "commit", "-m", "after"], repo, env).returncode == 0, "second commit failed")
 
         login = run([codex, "login", "status"], repo, env)
-        require(login.returncode == 1 and login.stdout.strip() == "Not logged in", "account storage was not empty")
+        login_lines = [line.strip() for line in (login.stdout + "\n" + login.stderr).splitlines() if line.strip()]
+        require(login.returncode == 1 and login_lines == ["Not logged in"], "account storage was not empty")
         startup = run([codex, "app-server", "--print-startup-config"], repo, env)
         require(startup.returncode == 0, "Codex startup policy probe failed")
         payload = json.loads(startup.stdout)
