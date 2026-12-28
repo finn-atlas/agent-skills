@@ -19,6 +19,7 @@ SYNTHETIC_KEY = "synthetic-ai-1197-proof"
 SYNTHETIC_FILE_KEY = "synthetic-ai-1197-file-proof"
 SYNTHETIC_PAT = "synthetic-ai-1197-pat-proof"
 SYNTHETIC_API_KEY = "synthetic-ai-1197-api-proof"
+SYNTHETIC_FALLBACK_KEY = "synthetic-ai-1197-fallback-proof"
 ENV_KEY = "OpenAI_Api_Key"
 RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
@@ -44,6 +45,7 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
                 f"Bearer {SYNTHETIC_KEY}",
                 f"Bearer {SYNTHETIC_FILE_KEY}",
                 f"Bearer {SYNTHETIC_API_KEY}",
+                f"Bearer {SYNTHETIC_FALLBACK_KEY}",
             },
         ))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
@@ -567,6 +569,10 @@ def main() -> None:
                         runtime_home = runtime_path / "codex-home"
                         if runtime_path in existing or runtime_home in denied_homes:
                             continue
+                        try:
+                            runtime_home.mkdir(exist_ok=True)
+                        except OSError:
+                            continue
                         if not runtime_home.is_dir():
                             continue
                         denied = run(
@@ -1075,6 +1081,163 @@ def main() -> None:
         )
         requirements_path.unlink()
 
+        system_config_path.write_text("# no system provider\n", encoding="utf-8")
+        excluded_api_home = scratch / "excluded-api-codex-home"
+        excluded_api_home.mkdir()
+        fallback_token_command = scratch / "fallback-token.cmd"
+        fallback_token_command.write_text(
+            f"@echo off\r\necho {SYNTHETIC_FALLBACK_KEY}\r\n",
+            encoding="utf-8",
+        )
+        (excluded_api_home / "config.toml").write_text(
+            "\n".join((
+                'model_provider = "review_api"',
+                'cli_auth_credentials_store = "file"',
+                "",
+                "[model_providers.review_api]",
+                'name = "AI-1197 policy-ineligible API fallback"',
+                f'base_url = "http://127.0.0.1:{port}/v1"',
+                'wire_api = "responses"',
+                "requires_openai_auth = false",
+                "request_max_retries = 0",
+                "stream_max_retries = 0",
+                "",
+                "[model_providers.review_api.auth]",
+                f"command = {json.dumps(str(fallback_token_command))}",
+                "",
+            )),
+            encoding="utf-8",
+        )
+        excluded_api_env = signed_out_env.copy()
+        excluded_api_env["CODEX_HOME"] = str(excluded_api_home)
+        excluded_api_seed = run(
+            [
+                codex,
+                "-c",
+                'cli_auth_credentials_store="file"',
+                "login",
+                "--with-api-key",
+            ],
+            repo,
+            excluded_api_env,
+            input_text=SYNTHETIC_FILE_KEY,
+        )
+        require(excluded_api_seed.returncode == 0, "excluded file API login could not be seeded")
+        excluded_auth_path = excluded_api_home / "auth.json"
+        require(excluded_auth_path.is_file(), "excluded file API login was absent")
+        excluded_auth_before = excluded_auth_path.read_bytes()
+        requirements_path.write_text(
+            'forced_login_method = "chatgpt"\n', encoding="utf-8",
+        )
+        status_requests_before = len(ProofHandler.requests)
+        excluded_native_status = run(
+            [codex, "login", "status"], repo, excluded_api_env,
+        )
+        excluded_native_lines = [
+            line.strip()
+            for line in (
+                excluded_native_status.stdout + "\n" + excluded_native_status.stderr
+            ).splitlines()
+            if line.strip()
+        ]
+        require(
+            excluded_native_status.returncode == 1
+            and excluded_native_lines == ["Not logged in"],
+            "native policy did not exclude the file API login",
+        )
+        require(
+            len(ProofHandler.requests) == status_requests_before,
+            "native policy status made an HTTP request",
+        )
+
+        def policy_excluded_fallback_review(
+            helper_path: Path,
+            status_path: Path,
+            scenario: str,
+        ) -> subprocess.CompletedProcess[str]:
+            if keyring_exec_marker.exists():
+                keyring_exec_marker.unlink()
+            trace_before = len(invocation_trace.read_text(encoding="utf-8").splitlines())
+            requests_before = len(ProofHandler.requests)
+            ProofHandler.exec_marker = keyring_exec_marker
+            ProofHandler.requests_before_exec.clear()
+            command = [
+                sys.executable,
+                str(helper_path),
+                "--mode",
+                "branch",
+                "--base",
+                "HEAD~1",
+                "--codex-bin",
+                str(wrapper),
+                "--model",
+                "proof-model",
+                "--engine-timeout-seconds",
+                "20",
+                "--status-output",
+                str(status_path),
+                "--no-web-search",
+            ]
+            try:
+                result = run_with_runtime_link_denied(command, excluded_api_env)
+            finally:
+                ProofHandler.exec_marker = None
+            require(result.returncode != 0, f"disposable {scenario} unexpectedly succeeded")
+            require(status_path.is_file(), f"{scenario} status was absent")
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            require(isinstance(status, dict), f"{scenario} status was invalid")
+            require(status.get("reviewer_exit_code") is not None, f"{scenario} fallback did not start")
+            require(
+                "unable to isolate Codex file authentication"
+                not in result.stdout + result.stderr,
+                f"{scenario} attempted the denied credential link",
+            )
+            invocations = [
+                json.loads(line)
+                for line in invocation_trace.read_text(encoding="utf-8").splitlines()[trace_before:]
+            ]
+            require(
+                sum(invocation[-2:] == ["login", "status"] for invocation in invocations) == 1,
+                f"{scenario} changed the bounded login probe",
+            )
+            require(
+                any("exec" in invocation for invocation in invocations),
+                f"{scenario} missed codex exec",
+            )
+            require(
+                not any(ProofHandler.requests_before_exec),
+                f"{scenario} made an HTTP request before codex exec",
+            )
+            headers = ProofHandler.authorization_headers[requests_before:]
+            require(headers, f"{scenario} did not reach the disposable endpoint")
+            require(
+                all(header == f"Bearer {SYNTHETIC_FALLBACK_KEY}" for header in headers),
+                f"{scenario} changed the fallback credential",
+            )
+            diagnostic = result.stdout + result.stderr
+            require(
+                SYNTHETIC_FILE_KEY not in diagnostic
+                and SYNTHETIC_FALLBACK_KEY not in diagnostic,
+                f"synthetic key appeared in {scenario} diagnostics",
+            )
+            return result
+
+        policy_excluded_fallback_review(
+            release_helper,
+            scratch / "release-excluded-api-fallback-status.json",
+            "v0.12.0 excluded API fallback",
+        )
+        policy_excluded_fallback_review(
+            helper,
+            scratch / "candidate-excluded-api-fallback-status.json",
+            "candidate excluded API fallback",
+        )
+        require(
+            excluded_auth_path.read_bytes() == excluded_auth_before,
+            "excluded file API login changed",
+        )
+        requirements_path.unlink()
+
         system_config_path.write_text(
             "\n".join(
                 [
@@ -1176,6 +1339,12 @@ def main() -> None:
         print("current_requirements_override_legacy_store=true")
         print("managed_auto_file_record_preserved=true")
         print("managed_auto_keyring_record_preserved=true")
+        print("policy_excluded_file_api_login=true")
+        print("policy_excluded_fallback_preflight_http_requests=0")
+        print("policy_excluded_fallback_release_endpoint_received=true")
+        print("policy_excluded_fallback_candidate_endpoint_received=true")
+        print("policy_excluded_fallback_auth_bytes_unchanged=true")
+        print("policy_excluded_fallback_windows_link_denied=true")
         print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
         print("system_provider_empty_account=true")
         print("system_provider_codex_api_key_unset=true")
