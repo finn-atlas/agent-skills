@@ -19,6 +19,8 @@ RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 POLICY_KEY = r"SOFTWARE\Policies\OpenAI\Codex"
 SYNTHETIC_KEYRING_KEY = "synthetic-ai-1197-registry-keyring"
 SYNTHETIC_PROVIDER_KEY = "synthetic-ai-1197-registry-provider"
+SYNTHETIC_FILE_KEY = "synthetic-ai-1197-registry-file"
+SYNTHETIC_OTHER_KEYRING_KEY = "synthetic-ai-1197-registry-other-keyring"
 PROVIDER_ENV_KEY = "OpenAI_Api_Key"
 
 
@@ -270,6 +272,11 @@ def main() -> None:
                     and SYNTHETIC_PROVIDER_KEY not in diagnostic,
                     f"synthetic key appeared in {scenario} diagnostics",
                 )
+                require(
+                    SYNTHETIC_FILE_KEY not in diagnostic
+                    and SYNTHETIC_OTHER_KEYRING_KEY not in diagnostic,
+                    f"synthetic account appeared in {scenario} diagnostics",
+                )
                 print(
                     scenario.replace(" ", "_")
                     + "_stderr="
@@ -403,6 +410,173 @@ def main() -> None:
                 "registry provider credential changed",
             )
 
+            system_config.write_text(
+                "\n".join((
+                    'model_provider = "gateway"',
+                    "",
+                    "[features]",
+                    "secret_auth_storage = false",
+                    "",
+                    "[model_providers.gateway]",
+                    'name = "AI-1197 registry account provider"',
+                    f'base_url = "http://127.0.0.1:{port}/v1"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = true",
+                    "request_max_retries = 0",
+                    "stream_max_retries = 0",
+                    "",
+                )),
+                encoding="utf-8",
+            )
+            dual_home = scratch / "dual-account-home"
+            dual_home.mkdir()
+            (dual_home / "config.toml").write_text(
+                'cli_auth_credentials_store = "auto"\n',
+                encoding="utf-8",
+            )
+            dual_env = base_env.copy()
+            dual_env["CODEX_HOME"] = str(dual_home)
+            dual_env["CODEX_AUTHAPI_BASE_URL"] = f"http://127.0.0.1:{port}"
+            dual_keyring_seeded = run(
+                [
+                    codex,
+                    "-c",
+                    "features.secret_auth_storage=false",
+                    "-c",
+                    'cli_auth_credentials_store="keyring"',
+                    "login",
+                    "--with-api-key",
+                ],
+                repo,
+                dual_env,
+                input_text=SYNTHETIC_OTHER_KEYRING_KEY,
+            )
+            require(
+                dual_keyring_seeded.returncode == 0,
+                "dual-account keyring could not be seeded",
+            )
+            dual_file_seeded = run(
+                [
+                    codex,
+                    "-c",
+                    'cli_auth_credentials_store="file"',
+                    "login",
+                    "--with-api-key",
+                ],
+                repo,
+                dual_env,
+                input_text=SYNTHETIC_FILE_KEY,
+            )
+            require(dual_file_seeded.returncode == 0, "dual-account file auth could not be seeded")
+            dual_auth_path = dual_home / "auth.json"
+            require(dual_auth_path.is_file(), "dual-account file auth was absent")
+            dual_auth_before = dual_auth_path.read_bytes()
+            default_requirements.write_text(
+                'cli_auth_credentials_store = "auto"\n',
+                encoding="utf-8",
+            )
+            winreg.SetValueEx(
+                policy_key,
+                "RequirementsPath",
+                0,
+                winreg.REG_DWORD,
+                7,
+            )
+            dword_release_headers = review(
+                release_helper,
+                dual_env,
+                scratch / "release-dword-status.json",
+                "release DWORD policy",
+            )
+            dword_candidate_headers = review(
+                helper,
+                dual_env,
+                scratch / "candidate-dword-status.json",
+                "candidate DWORD policy",
+            )
+            expected_file_header = f"Bearer {SYNTHETIC_FILE_KEY}"
+            require(dword_release_headers, "release DWORD policy missed the endpoint")
+            require(dword_candidate_headers, "candidate DWORD policy missed the endpoint")
+            require(
+                all(header == expected_file_header for header in dword_release_headers),
+                "release DWORD policy changed the file account",
+            )
+            require(
+                all(header == expected_file_header for header in dword_candidate_headers),
+                "candidate DWORD policy changed the file account",
+            )
+            require(dual_auth_path.read_bytes() == dual_auth_before, "DWORD policy changed auth.json")
+
+            requirements_path.write_text(
+                'cli_auth_credentials_store = "auto"\n',
+                encoding="utf-8",
+            )
+            winreg.SetValueEx(
+                policy_key,
+                "RequirementsPath",
+                0,
+                winreg.REG_MULTI_SZ,
+                [str(requirements_path)],
+            )
+            multi_release_headers = review(
+                release_helper,
+                dual_env,
+                scratch / "release-multi-status.json",
+                "release multi-string policy",
+            )
+            multi_candidate_headers = review(
+                helper,
+                dual_env,
+                scratch / "candidate-multi-status.json",
+                "candidate multi-string policy",
+            )
+            require(multi_release_headers, "release multi-string policy missed the endpoint")
+            require(multi_candidate_headers, "candidate multi-string policy missed the endpoint")
+            require(
+                all(header == expected_file_header for header in multi_release_headers),
+                "release multi-string policy changed the file account",
+            )
+            require(
+                all(header == expected_file_header for header in multi_candidate_headers),
+                "candidate multi-string policy changed the file account",
+            )
+            require(
+                dual_auth_path.read_bytes() == dual_auth_before,
+                "multi-string policy changed auth.json",
+            )
+            winreg.DeleteValue(policy_key, "RequirementsPath")
+            default_requirements.unlink()
+            dual_keyring_status = run(
+                [
+                    codex,
+                    "-c",
+                    "features.secret_auth_storage=false",
+                    "-c",
+                    'cli_auth_credentials_store="keyring"',
+                    "login",
+                    "status",
+                ],
+                repo,
+                dual_env,
+            )
+            require(
+                dual_keyring_status.returncode == 0,
+                "dual-account keyring changed",
+            )
+            dual_logged_out = run(
+                [
+                    codex,
+                    "-c",
+                    "features.secret_auth_storage=false",
+                    "-c",
+                    'cli_auth_credentials_store="keyring"',
+                    "logout",
+                ],
+                repo,
+                dual_env,
+            )
+            require(dual_logged_out.returncode == 0, "dual-account keyring cleanup failed")
+
             logged_out = run(
                 [
                     codex,
@@ -432,6 +606,12 @@ def main() -> None:
             print("registry_provider_login_status_local_only=true")
             print("registry_provider_requests_before_exec=0")
             print("registry_provider_endpoint_received=true")
+            print("registry_dword_default_requirements=true")
+            print("registry_dword_file_account_preserved=true")
+            print("registry_multi_string_requirements=true")
+            print("registry_multi_string_file_account_preserved=true")
+            print("registry_dual_account_auth_bytes_unchanged=true")
+            print("registry_dual_account_keyring_preserved=true")
     finally:
         if policy_written:
             try:
