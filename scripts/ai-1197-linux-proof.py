@@ -16,23 +16,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-linux-proof"
 SYNTHETIC_CODEX_KEY = "synthetic-ai-1197-linux-codex-proof"
+SYNTHETIC_FILE_KEY = "synthetic-ai-1197-linux-file-proof"
+SYNTHETIC_FALLBACK_KEY = "synthetic-ai-1197-linux-fallback-proof"
 RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
 
 class ProofHandler(http.server.BaseHTTPRequestHandler):
     requests: list[tuple[str, bool]] = []
     authorization_headers: list[str | None] = []
+    exec_marker: Path | None = None
+    requests_before_exec: list[bool] = []
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
         authorization = self.headers.get("Authorization")
         self.authorization_headers.append(authorization)
+        self.requests_before_exec.append(
+            self.exec_marker is not None and not self.exec_marker.exists()
+        )
         self.requests.append((
             self.path,
             authorization in {
                 f"Bearer {SYNTHETIC_KEY}",
                 f"Bearer {SYNTHETIC_CODEX_KEY}",
+                f"Bearer {SYNTHETIC_FILE_KEY}",
+                f"Bearer {SYNTHETIC_FALLBACK_KEY}",
             },
         ))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
@@ -304,6 +313,181 @@ def main() -> None:
                 "synthetic CODEX_API_KEY appeared in diagnostics",
             )
 
+            requirements_login_policy = 'allowed_login_methods = ["api", "chatgpt"]\n'
+            written = run(
+                ["sudo", "tee", str(requirements_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=requirements_login_policy,
+            )
+            require(written.returncode == 0, "managed login requirements were not written")
+            fallback_token = scratch / "fallback-token"
+            fallback_token.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' '{SYNTHETIC_FALLBACK_KEY}'\n",
+                encoding="utf-8",
+            )
+            fallback_token.chmod(0o700)
+            source_home = scratch / "symlink-codex-home"
+            source_home.mkdir()
+            target_auth = scratch / "symlink-auth-target.json"
+            target_auth.write_text(
+                json.dumps({
+                    "auth_mode": "apikey",
+                    "OPENAI_API_KEY": SYNTHETIC_FILE_KEY,
+                }),
+                encoding="utf-8",
+            )
+            auth_link = source_home / "auth.json"
+            auth_link.symlink_to(target_auth)
+            source_home.joinpath("config.toml").write_text(
+                "\n".join((
+                    'model_provider = "review_api"',
+                    'cli_auth_credentials_store = "file"',
+                    'forced_login_method = "chatgpt"',
+                    "",
+                    "[model_providers.review_api]",
+                    'name = "AI-1197 Linux fallback proof"',
+                    'base_url = "https://api.openai.com/v1"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = false",
+                    "",
+                    "[model_providers.review_api.auth]",
+                    f"command = {json.dumps(str(fallback_token))}",
+                    "",
+                )),
+                encoding="utf-8",
+            )
+            exec_marker = scratch / "native-exec-started"
+            trace = scratch / "native-wrapper-trace.jsonl"
+            wrapper = scratch / "codex-wrapper"
+            wrapper.write_text(
+                "\n".join((
+                    f"#!{sys.executable}",
+                    "import json, pathlib, subprocess, sys",
+                    f"codex = {json.dumps(codex)}",
+                    f"trace = pathlib.Path({json.dumps(str(trace))})",
+                    f"exec_marker = pathlib.Path({json.dumps(str(exec_marker))})",
+                    f"local_provider = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
+                    "arguments = sys.argv[1:]",
+                    "if 'exec' in arguments:",
+                    "    exec_marker.write_text('started', encoding='utf-8')",
+                    "    arguments = [local_provider if item.startswith('model_providers.review_api.base_url=') else item for item in arguments]",
+                    "    arguments[:0] = ['-c', 'model_providers.review_api.request_max_retries=0', '-c', 'model_providers.review_api.stream_max_retries=0']",
+                    "with trace.open('a', encoding='utf-8') as output:",
+                    "    output.write(json.dumps(arguments) + '\\n')",
+                    "result = subprocess.run([codex, *arguments], stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, check=False)",
+                    "raise SystemExit(result.returncode)",
+                    "",
+                )),
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o700)
+            ProofHandler.exec_marker = exec_marker
+            symlink_env = env.copy()
+            symlink_env["CODEX_HOME"] = str(source_home)
+            symlink_env.pop("OPENAI_API_KEY", None)
+            symlink_env.pop("CODEX_API_KEY", None)
+
+            def symlink_review(
+                helper_path: Path,
+                status_name: str,
+                *,
+                expect_file_account: bool,
+            ) -> subprocess.CompletedProcess[str]:
+                status_path = scratch / status_name
+                exec_marker.unlink(missing_ok=True)
+                trace_before = len(trace.read_text(encoding="utf-8").splitlines()) if trace.exists() else 0
+                headers_before = len(ProofHandler.authorization_headers)
+                pre_exec_before = len(ProofHandler.requests_before_exec)
+                result = run(
+                    [
+                        sys.executable,
+                        str(helper_path),
+                        "--mode",
+                        "branch",
+                        "--base",
+                        "HEAD~1",
+                        "--codex-bin",
+                        str(wrapper),
+                        "--model",
+                        "proof-model",
+                        "--engine-timeout-seconds",
+                        "20",
+                        "--status-output",
+                        str(status_path),
+                        "--no-web-search",
+                    ],
+                    repo,
+                    symlink_env,
+                )
+                require(result.returncode != 0, "disposable symlink review unexpectedly succeeded")
+                require(status_path.is_file(), "symlink review status was absent")
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                require(status.get("reviewer_exit_code") is not None, "native reviewer did not launch")
+                invocations = [
+                    json.loads(line)
+                    for line in trace.read_text(encoding="utf-8").splitlines()[trace_before:]
+                ]
+                exec_invocations = [arguments for arguments in invocations if "exec" in arguments]
+                require(exec_invocations, "native Codex execution was skipped")
+                require(
+                    all(not any('model_provider="review_api"' in item for item in arguments)
+                        for arguments in exec_invocations),
+                    "configured fallback was selected before native startup",
+                )
+                require(
+                    not any(ProofHandler.requests_before_exec[pre_exec_before:]),
+                    "the endpoint received a request before native Codex execution",
+                )
+                headers = ProofHandler.authorization_headers[headers_before:]
+                if expect_file_account:
+                    require(headers, "native file account did not reach the endpoint")
+                    require(
+                        all(header == f"Bearer {SYNTHETIC_FILE_KEY}" for header in headers),
+                        "native startup changed the file account",
+                    )
+                else:
+                    require(not headers, "malformed file account reached the endpoint")
+                diagnostic = result.stdout + result.stderr
+                require(
+                    all(secret not in diagnostic for secret in (
+                        SYNTHETIC_FILE_KEY, SYNTHETIC_FALLBACK_KEY,
+                    )),
+                    "synthetic proof credential appeared in diagnostics",
+                )
+                return result
+
+            target_before = target_auth.read_bytes()
+            release_symlink_result = symlink_review(
+                release_helper,
+                "release-symlink-managed-api-status.json",
+                expect_file_account=True,
+            )
+            candidate_symlink_result = symlink_review(
+                helper,
+                "candidate-symlink-managed-api-status.json",
+                expect_file_account=True,
+            )
+            require(auth_link.is_symlink(), "file account symlink changed")
+            require(target_auth.read_bytes() == target_before, "file account target changed")
+
+            written = run(
+                ["sudo", "tee", str(legacy_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
+            )
+            require(written.returncode == 0, "API-excluding legacy policy was not written")
+            malformed_bytes = b'{"auth_mode":"apikey","OPENAI_API_KEY":42}'
+            target_auth.write_bytes(malformed_bytes)
+            malformed_result = symlink_review(
+                helper,
+                "candidate-malformed-symlink-status.json",
+                expect_file_account=False,
+            )
+            require(auth_link.is_symlink(), "malformed file account symlink changed")
+            require(target_auth.read_bytes() == malformed_bytes, "malformed file account changed")
+
             print(f"linux={platform.platform()}")
             print(f"codex={version.stdout.strip()}")
             print(f"release_commit={RELEASE_COMMIT}")
@@ -316,7 +500,22 @@ def main() -> None:
             print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")
             print("legacy_managed_api_overrode_operator_chatgpt=true")
             print("managed_api_codex_key_endpoint_received=true")
+            print("release_symlink_legacy_api_native=true")
+            print("candidate_symlink_legacy_api_native=true")
+            print("symlink_file_identity_preserved=true")
+            print("symlink_auth_bytes_preserved=true")
+            print("fallback_not_selected_early=true")
+            print("fallback_pre_exec_requests=0")
+            print("malformed_api_key_deferred_to_native=true")
+            print("malformed_auth_bytes_preserved=true")
             for label, result in (("release", release_result), ("candidate", candidate_result)):
+                diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
+                print(f"{label}_stderr=" + diagnostic)
+            for label, result in (
+                ("release_symlink", release_symlink_result),
+                ("candidate_symlink", candidate_symlink_result),
+                ("malformed_symlink", malformed_result),
+            ):
                 diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
                 print(f"{label}_stderr=" + diagnostic)
     finally:
