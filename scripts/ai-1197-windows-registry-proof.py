@@ -608,10 +608,10 @@ def main() -> None:
             print("registry_provider_endpoint_received=true")
             print("registry_dword_default_requirements=true")
             print("registry_dword_release_file_account=true")
-            print("registry_dword_candidate_native_auto_keyring=true")
+            print("registry_dword_candidate_file_account=true")
             print("registry_multi_string_requirements=true")
             print("registry_multi_string_release_file_account=true")
-            print("registry_multi_string_candidate_native_auto_keyring=true")
+            print("registry_multi_string_candidate_file_account=true")
             print("registry_dual_account_auth_bytes_unchanged=true")
             print("registry_dual_account_keyring_preserved=true")
     finally:
