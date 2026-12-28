@@ -1097,6 +1097,10 @@ def main() -> None:
         requirements_path.unlink()
 
         system_config_path.write_text("# no system provider\n", encoding="utf-8")
+        requirements_path.write_text(
+            'allowed_login_methods = ["api", "chatgpt"]\n',
+            encoding="utf-8",
+        )
         excluded_api_home = scratch / "excluded-api-codex-home"
         excluded_api_home.mkdir()
         fallback_token_command = scratch / "fallback-token.cmd"
@@ -1328,10 +1332,12 @@ def main() -> None:
         finally:
             rewrite_review_api.unlink(missing_ok=True)
         print("policy_excluded_candidate_fallback=true", flush=True)
+        print("policy_excluded_allowed_both=true", flush=True)
         require(
             excluded_auth_path.read_bytes() == excluded_auth_before,
             "excluded file API login changed",
         )
+        requirements_path.unlink()
         system_config_path.write_text(
             "\n".join(
                 [

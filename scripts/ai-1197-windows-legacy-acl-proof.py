@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -236,7 +237,12 @@ def main() -> None:
             helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
             ProofHandler.exec_marker = exec_marker
 
-            def review(codex_home: Path, status_name: str) -> subprocess.CompletedProcess[str]:
+            def review(
+                codex_home: Path,
+                status_name: str,
+                *,
+                expect_endpoint: bool = True,
+            ) -> subprocess.CompletedProcess[str]:
                 review_env = env.copy()
                 review_env["CODEX_HOME"] = str(codex_home)
                 review_env["TEMP"] = str(shared_temp)
@@ -299,11 +305,12 @@ def main() -> None:
                     "legacy Windows path staged probe credentials in shared temporary storage",
                 )
                 headers = ProofHandler.authorization_headers[requests_before:]
-                require(headers, "native Codex did not reach the endpoint")
-                require(
-                    all(header == f"Bearer {SYNTHETIC_KEY}" for header in headers),
-                    "native Codex changed the file account",
-                )
+                if expect_endpoint:
+                    require(headers, "native Codex did not reach the endpoint")
+                    require(
+                        all(header == f"Bearer {SYNTHETIC_KEY}" for header in headers),
+                        "native Codex changed the file account",
+                    )
                 require(
                     not any(ProofHandler.requests_before_exec[pre_exec_before:]),
                     "the endpoint received a request before native Codex execution",
@@ -325,26 +332,38 @@ def main() -> None:
                 "/grant:r",
                 f"*{user_sid}:(OI)(CI)F",
             )
-            symlink_target_env = env.copy()
-            symlink_target_env["CODEX_HOME"] = str(symlink_target_home)
-            symlink_seeded = run(
-                [
-                    codex,
-                    "-c",
-                    "features.secret_auth_storage=false",
-                    "-c",
-                    'cli_auth_credentials_store="file"',
-                    "login",
-                    "--with-api-key",
-                ],
-                repo,
-                symlink_target_env,
-                input_text=SYNTHETIC_KEY,
-            )
-            require(symlink_seeded.returncode == 0, "symlink target account could not be seeded")
             symlink_target_auth = symlink_target_home / "auth.json"
-            require(symlink_target_auth.is_file(), "symlink target account was not written")
+            symlink_target_auth.write_text(
+                json.dumps({
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": "synthetic-access-token",
+                        "refresh_token": "synthetic-refresh-token",
+                        "id_token": "synthetic-id-token",
+                    },
+                }),
+                encoding="utf-8",
+            )
             symlink_auth_before = symlink_target_auth.read_bytes()
+            helper_module = runpy.run_path(str(helper))
+            saved_environment = os.environ.copy()
+            try:
+                os.environ["CODEX_HOME"] = str(symlink_target_home)
+                regular_fixture_probe_eligible = helper_module[
+                    "codex_login_probe_is_local_only"
+                ](
+                    repo,
+                    policy=helper_module["CodexSystemAuthPolicy"](True, False),
+                    env={"CODEX_HOME": str(symlink_target_home)},
+                    auth_flags=("-c", 'cli_auth_credentials_store="file"'),
+                )
+            finally:
+                os.environ.clear()
+                os.environ.update(saved_environment)
+            require(
+                regular_fixture_probe_eligible,
+                "regular ChatGPT fixture was not probe-eligible",
+            )
             symlink_home = scratch / "symlink-codex-home"
             symlink_home.mkdir()
             icacls(symlink_home, base_env, "/inheritance:r")
@@ -357,7 +376,11 @@ def main() -> None:
             symlink_auth = symlink_home / "auth.json"
             symlink_auth.symlink_to(symlink_target_auth)
             require(symlink_auth.is_symlink(), "existing file account symlink was unavailable")
-            symlink_result = review(symlink_home, "symlink-status.json")
+            symlink_result = review(
+                symlink_home,
+                "symlink-status.json",
+                expect_endpoint=False,
+            )
             require(symlink_auth.is_symlink(), "existing file account symlink changed")
             require(
                 symlink_target_auth.read_bytes() == symlink_auth_before,
@@ -379,6 +402,7 @@ def main() -> None:
             print("pre_exec_requests=0")
             print("source_auth_unchanged=true")
             print("symlink_native_exec=true")
+            print("symlink_regular_fixture_probe_eligible=true")
             print("symlink_auth_unchanged=true")
             print("endpoint_received=true")
     finally:
