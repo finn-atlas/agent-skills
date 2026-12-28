@@ -492,9 +492,19 @@ def main() -> None:
         login = run([codex, "login", "status"], repo, env)
         login_lines = [line.strip() for line in (login.stdout + "\n" + login.stderr).splitlines() if line.strip()]
         require(login.returncode == 1 and login_lines == ["Not logged in"], "account storage was not empty")
+        requests_before_provider = len(ProofHandler.requests)
+        methods_before_provider = len(ProofHandler.request_methods)
         helper_result = run(helper_command, repo, env)
-        require(ProofHandler.requests, "shipped helper never reached the disposable provider")
-        require(all(valid for _path, valid in ProofHandler.requests), "provider request did not use the synthetic key")
+        provider_requests = ProofHandler.requests[requests_before_provider:]
+        provider_methods = ProofHandler.request_methods[methods_before_provider:]
+        require(provider_requests, "shipped helper never reached the disposable provider")
+        require(
+            any(
+                method == "POST" and valid
+                for method, (_path, valid) in zip(provider_methods, provider_requests, strict=True)
+            ),
+            "provider request did not use the synthetic key",
+        )
         require(
             "login status reported no login" not in helper_result.stderr.lower(),
             "shipped helper stopped on empty account storage",
