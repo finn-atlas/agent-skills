@@ -44,6 +44,11 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install native Codex CLI
-        run: npm install --global --ignore-scripts --no-audit --no-fund @openai/codex@0.164.0
+        run: |
+          set -euo pipefail
+          npm install --global --ignore-scripts --no-audit --no-fund @openai/codex@0.164.0
+          native=$(find "$(npm root --global)/@openai/codex/node_modules" -type f -path '*/bin/codex' -print -quit)
+          test -n "$native"
+          sudo install -m 0755 "$native" /usr/local/bin/codex-ai1197
       - name: Prove legacy provider behavior
         run: python scripts/ai-1197-linux-proof.py

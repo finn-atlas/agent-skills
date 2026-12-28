@@ -63,7 +63,7 @@ def require(condition: bool, message: str) -> None:
 
 def main() -> None:
     require(sys.platform == "linux", "native Linux is required")
-    codex = shutil.which("codex")
+    codex = shutil.which("codex-ai1197") or shutil.which("codex")
     require(codex is not None, "codex executable is unavailable")
     version = run([codex, "--version"], ROOT, os.environ.copy())
     require(version.returncode == 0 and "0.164.0" in version.stdout, "unexpected Codex version")
