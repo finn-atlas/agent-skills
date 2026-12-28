@@ -210,10 +210,12 @@ def main() -> None:
             exec_marker = scratch / "exec-started"
             link_denial_marker = scratch / "runtime-link-denied"
             rewrite_review_api = scratch / "rewrite-review-api"
+            native_home_override = scratch / "native-home-override"
             wrapper_script = scratch / "codex-wrapper.py"
             wrapper_script.write_text(
                 "\n".join((
                     "import json",
+                    "import os",
                     "from pathlib import Path",
                     "import subprocess",
                     "import sys",
@@ -224,6 +226,7 @@ def main() -> None:
                     f"exec_marker = Path({json.dumps(str(exec_marker))})",
                     f"link_denial_marker = Path({json.dumps(str(link_denial_marker))})",
                     f"rewrite_review_api = Path({json.dumps(str(rewrite_review_api))})",
+                    f"native_home_override = Path({json.dumps(str(native_home_override))})",
                     f"local_review_api = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
                     "arguments = list(sys.argv[1:])",
                     "probe_homes = list(shared_temp.rglob('probe-codex-home'))",
@@ -237,10 +240,13 @@ def main() -> None:
                     "    deadline = time.monotonic() + 5",
                     "    while not link_denial_marker.exists() and time.monotonic() < deadline:",
                     "        time.sleep(0.01)",
-                    "    if rewrite_review_api.exists() and not link_denial_marker.exists():",
+                    "    if rewrite_review_api.exists() and not link_denial_marker.exists() and not native_home_override.exists():",
                     "        raise SystemExit(70)",
                     "    exec_marker.write_text('started', encoding='utf-8')",
-                    "result = subprocess.run([codex, *arguments], stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, check=False)",
+                    "child_env = os.environ.copy()",
+                    "if 'exec' in arguments and native_home_override.exists():",
+                    "    child_env['CODEX_HOME'] = native_home_override.read_text(encoding='utf-8')",
+                    "result = subprocess.run([codex, *arguments], stdin=sys.stdin.buffer, stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, check=False, env=child_env)",
                     "raise SystemExit(result.returncode)",
                     "",
                 )),
@@ -504,6 +510,7 @@ def main() -> None:
 
             def native_policy_diagnostic_review(
                 codex_home: Path,
+                native_codex_home: Path,
                 status_name: str,
                 scenario: str,
                 expected_markers: tuple[str, ...],
@@ -521,27 +528,33 @@ def main() -> None:
                     trace.read_text(encoding="utf-8").splitlines()
                 ) if trace.exists() else 0
                 requests_before = len(ProofHandler.authorization_headers)
-                result = run(
-                    [
-                        sys.executable,
-                        str(helper),
-                        "--mode",
-                        "branch",
-                        "--base",
-                        "HEAD~1",
-                        "--codex-bin",
-                        str(wrapper),
-                        "--model",
-                        "proof-model",
-                        "--engine-timeout-seconds",
-                        "20",
-                        "--status-output",
-                        str(status_path),
-                        "--no-web-search",
-                    ],
-                    repo,
-                    review_env,
+                native_home_override.write_text(
+                    str(native_codex_home), encoding="utf-8",
                 )
+                try:
+                    result = run(
+                        [
+                            sys.executable,
+                            str(helper),
+                            "--mode",
+                            "branch",
+                            "--base",
+                            "HEAD~1",
+                            "--codex-bin",
+                            str(wrapper),
+                            "--model",
+                            "proof-model",
+                            "--engine-timeout-seconds",
+                            "20",
+                            "--status-output",
+                            str(status_path),
+                            "--no-web-search",
+                        ],
+                        repo,
+                        review_env,
+                    )
+                finally:
+                    native_home_override.unlink(missing_ok=True)
                 require(result.returncode != 0, f"disposable {scenario} succeeded")
                 require(status_path.is_file(), f"{scenario} status was absent")
                 status = json.loads(status_path.read_text(encoding="utf-8"))
@@ -756,6 +769,15 @@ def main() -> None:
                 ),
                 encoding="utf-8",
             )
+            workspace_native_home = scratch / "workspace-conflict-native-home"
+            workspace_native_home.mkdir()
+            (workspace_native_home / "auth.json").symlink_to(workspace_target_auth)
+            (workspace_native_home / "config.toml").write_text(
+                'cli_auth_credentials_store = "file"\n'
+                'forced_login_method = "chatgpt"\n'
+                'forced_chatgpt_workspace_id = "operator-workspace"\n',
+                encoding="utf-8",
+            )
             system_requirements.write_text(
                 'allowed_login_methods = ["chatgpt"]\n'
                 'allowed_chatgpt_workspaces = ["managed-workspace"]\n',
@@ -765,6 +787,7 @@ def main() -> None:
             try:
                 workspace_diagnostic = native_policy_diagnostic_review(
                     workspace_home,
+                    workspace_native_home,
                     "workspace-conflict-status.json",
                     "workspace-conflict native policy",
                     (
@@ -805,6 +828,14 @@ def main() -> None:
                 fallback_config,
                 encoding="utf-8",
             )
+            non_utf8_native_home = scratch / "non-utf8-native-home"
+            non_utf8_native_home.mkdir()
+            (non_utf8_native_home / "auth.json").symlink_to(non_utf8_target_auth)
+            (non_utf8_native_home / "config.toml").write_text(
+                'cli_auth_credentials_store = "file"\n'
+                'forced_login_method = "chatgpt"\n',
+                encoding="utf-8",
+            )
             system_requirements.write_text(
                 'allowed_login_methods = ["chatgpt"]\n',
                 encoding="utf-8",
@@ -813,6 +844,7 @@ def main() -> None:
             try:
                 non_utf8_diagnostic = native_policy_diagnostic_review(
                     non_utf8_home,
+                    non_utf8_native_home,
                     "non-utf8-status.json",
                     "non-UTF-8 native auth",
                     (
