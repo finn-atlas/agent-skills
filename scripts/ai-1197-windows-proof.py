@@ -253,9 +253,11 @@ def main() -> None:
         release_helper = scratch / "autoreview-v0.12.0"
         release_helper.write_text(release_source.stdout, encoding="utf-8")
 
-        def keyring_review(
+        def account_review(
             helper_path: Path,
             status_path: Path,
+            review_env: dict[str, str],
+            scenario: str,
         ) -> tuple[dict[str, object], subprocess.CompletedProcess[str]]:
             result = run(
                 [
@@ -277,27 +279,31 @@ def main() -> None:
                     "--no-web-search",
                 ],
                 repo,
-                keyring_env,
+                review_env,
             )
-            require(result.returncode != 0, "disposable keyring review unexpectedly succeeded")
+            require(result.returncode != 0, f"disposable {scenario} review unexpectedly succeeded")
             if not status_path.is_file():
                 diagnostic = result.stderr[-4000:]
-                require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in keyring diagnostic")
+                require(SYNTHETIC_KEY not in diagnostic, f"synthetic key appeared in {scenario} diagnostic")
                 print("missing_status_stderr=" + diagnostic.replace(str(scratch), "<scratch>"))
-            require(status_path.is_file(), "keyring review status was absent")
+            require(status_path.is_file(), f"{scenario} review status was absent")
             status = json.loads(status_path.read_text(encoding="utf-8"))
-            require(isinstance(status, dict), "keyring review status was invalid")
-            require(status.get("reviewer_exit_code") is not None, "keyring reviewer did not launch")
+            require(isinstance(status, dict), f"{scenario} review status was invalid")
+            require(status.get("reviewer_exit_code") is not None, f"{scenario} reviewer did not launch")
             return status, result
 
         requests_before_keyring = len(ProofHandler.requests)
-        release_status, release_result = keyring_review(
+        release_status, release_result = account_review(
             release_helper,
             scratch / "release-keyring-status.json",
+            keyring_env,
+            "keyring",
         )
-        candidate_status, candidate_result = keyring_review(
+        candidate_status, candidate_result = account_review(
             helper,
             scratch / "candidate-keyring-status.json",
+            keyring_env,
+            "keyring",
         )
         print("release_keyring_status=" + json.dumps(release_status, sort_keys=True))
         print("candidate_keyring_status=" + json.dumps(candidate_status, sort_keys=True))
@@ -308,6 +314,68 @@ def main() -> None:
         keyring_requests = ProofHandler.requests[requests_before_keyring:]
         require(len(keyring_requests) >= 2, "keyring reviews did not reach the endpoint")
         require(all(valid for _path, valid in keyring_requests), "keyring account changed")
+
+        system_config_path.write_text(
+            'cli_auth_credentials_store = "keyring"\n'
+            "[features]\n"
+            "secret_auth_storage = false\n",
+            encoding="utf-8",
+        )
+        file_home = scratch / "file-codex-home"
+        file_home.mkdir()
+        file_env = env.copy()
+        file_env["CODEX_HOME"] = str(file_home)
+        file_env.pop("CODEX_API_KEY", None)
+        file_env.pop("OPENAI_API_KEY", None)
+        file_env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+        file_env["ProgramData"] = str(decoy_program_data)
+        file_seeded = run(
+            [codex, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],
+            repo,
+            file_env,
+            input_text=SYNTHETIC_KEY,
+        )
+        require(file_seeded.returncode == 0, "file account could not be seeded")
+        require((file_home / "auth.json").is_file(), "file account was not written")
+        keyring_status = run([codex, "login", "status"], repo, file_env)
+        keyring_lines = [
+            line.strip()
+            for line in (keyring_status.stdout + "\n" + keyring_status.stderr).splitlines()
+            if line.strip()
+        ]
+        require(
+            keyring_status.returncode == 1 and keyring_lines == ["Not logged in"],
+            "system-selected keyring was not empty",
+        )
+        file_status = run(
+            [codex, "-c", 'cli_auth_credentials_store="file"', "login", "status"],
+            repo,
+            file_env,
+        )
+        require(file_status.returncode == 0, "file account was unavailable")
+        requests_before_file = len(ProofHandler.requests)
+        release_file_status, release_file_result = account_review(
+            release_helper,
+            scratch / "release-file-status.json",
+            file_env,
+            "file-auth",
+        )
+        candidate_file_status, candidate_file_result = account_review(
+            helper,
+            scratch / "candidate-file-status.json",
+            file_env,
+            "file-auth",
+        )
+        for label, result in (
+            ("release", release_file_result),
+            ("candidate", candidate_file_result),
+        ):
+            diagnostic = result.stderr[-4000:]
+            require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in file-auth diagnostic")
+            print(f"{label}_file_stderr=" + diagnostic.replace(str(scratch), "<scratch>"))
+        file_requests = ProofHandler.requests[requests_before_file:]
+        require(len(file_requests) >= 2, "file-auth reviews did not reach the endpoint")
+        require(all(valid for _path, valid in file_requests), "file account changed")
 
         system_config_path.write_text(
             "\n".join(
@@ -382,6 +450,10 @@ def main() -> None:
         print(f"candidate_keyring_reviewer_exit={candidate_status['reviewer_exit_code']}")
         print("keyring_account_preserved=true")
         print("known_folder_ignores_program_data_environment=true")
+        print(f"release_file_reviewer_exit={release_file_status['reviewer_exit_code']}")
+        print(f"candidate_file_reviewer_exit={candidate_file_status['reviewer_exit_code']}")
+        print("system_keyring_empty=true")
+        print("file_account_preserved=true")
         print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
         print("system_provider_empty_account=true")
         print("system_provider_codex_api_key_unset=true")

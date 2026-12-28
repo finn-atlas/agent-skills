@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SYNTHETIC_KEY = "synthetic-ai-1197-linux-proof"
+RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
+
+
+class ProofHandler(http.server.BaseHTTPRequestHandler):
+    requests: list[tuple[str, bool]] = []
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        self.requests.append(
+            (self.path, self.headers.get("Authorization") == f"Bearer {SYNTHETIC_KEY}")
+        )
+        body = b'{"error":{"message":"intentional disposable proof response"}}'
+        self.send_response(500)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format: str, *_args: object) -> None:
+        return
+
+
+def run(
+    command: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    *,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=env,
+        text=True,
+        input=input_text,
+        capture_output=True,
+        check=False,
+    )
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def main() -> None:
+    require(sys.platform == "linux", "native Linux is required")
+    codex = shutil.which("codex")
+    require(codex is not None, "codex executable is unavailable")
+    version = run([codex, "--version"], ROOT, os.environ.copy())
+    require(version.returncode == 0 and "0.164.0" in version.stdout, "unexpected Codex version")
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProofHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    port = server.server_address[1]
+    legacy_path = Path("/etc/codex/managed_config.toml")
+    require(not legacy_path.exists(), "hosted runner already has legacy managed config")
+
+    try:
+        installed = run(
+            ["sudo", "install", "-d", "-m", "0755", str(legacy_path.parent)],
+            ROOT,
+            os.environ.copy(),
+        )
+        require(installed.returncode == 0, "legacy config directory could not be created")
+        legacy_config = "\n".join(
+            [
+                'model_provider = "gateway"',
+                "",
+                "[model_providers.gateway]",
+                'name = "AI-1197 legacy provider"',
+                f'base_url = "http://127.0.0.1:{port}/v1"',
+                'env_key = "OPENAI_API_KEY"',
+                'wire_api = "responses"',
+                "requires_openai_auth = true",
+                "request_max_retries = 0",
+                "stream_max_retries = 0",
+                "",
+            ]
+        )
+        written = run(
+            ["sudo", "tee", str(legacy_path)],
+            ROOT,
+            os.environ.copy(),
+            input_text=legacy_config,
+        )
+        require(written.returncode == 0 and legacy_path.is_file(), "legacy config was not written")
+
+        with tempfile.TemporaryDirectory(prefix="ai-1197-linux-proof-") as scratch_text:
+            scratch = Path(scratch_text)
+            codex_home = scratch / "empty-codex-home"
+            codex_home.mkdir()
+            repo = scratch / "repo"
+            repo.mkdir()
+            env = os.environ.copy()
+            env["CODEX_HOME"] = str(codex_home)
+            env["OPENAI_API_KEY"] = SYNTHETIC_KEY
+            env.pop("CODEX_API_KEY", None)
+            env["DISABLE_TELEMETRY"] = "1"
+
+            for command in (
+                ["git", "init", "-b", "main"],
+                ["git", "config", "user.name", "AI-1197 Proof"],
+                ["git", "config", "user.email", "proof@invalid.example"],
+            ):
+                result = run(command, repo, env)
+                require(result.returncode == 0, f"scratch Git setup failed: {command[1]}")
+            (repo / "proof.txt").write_text("before\n", encoding="utf-8")
+            require(run(["git", "add", "proof.txt"], repo, env).returncode == 0, "Git add failed")
+            require(
+                run(["git", "commit", "-m", "before"], repo, env).returncode == 0,
+                "first commit failed",
+            )
+            (repo / "proof.txt").write_text("after\n", encoding="utf-8")
+            require(
+                run(["git", "add", "proof.txt"], repo, env).returncode == 0,
+                "second Git add failed",
+            )
+            require(
+                run(["git", "commit", "-m", "after"], repo, env).returncode == 0,
+                "second commit failed",
+            )
+
+            login = run([codex, "login", "status"], repo, env)
+            login_lines = [
+                line.strip()
+                for line in (login.stdout + "\n" + login.stderr).splitlines()
+                if line.strip()
+            ]
+            require(
+                login.returncode == 1 and login_lines == ["Not logged in"],
+                "account storage was not empty",
+            )
+
+            release_source = run(
+                [
+                    "git",
+                    "show",
+                    f"{RELEASE_COMMIT}:skills/autoreview/scripts/autoreview",
+                ],
+                ROOT,
+                env,
+            )
+            require(release_source.returncode == 0, "v0.12.0 helper was unavailable")
+            release_helper = scratch / "autoreview-v0.12.0"
+            release_helper.write_text(release_source.stdout, encoding="utf-8")
+            helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
+
+            def review(
+                helper_path: Path,
+                status_path: Path,
+            ) -> tuple[dict[str, object], subprocess.CompletedProcess[str]]:
+                result = run(
+                    [
+                        sys.executable,
+                        str(helper_path),
+                        "--mode",
+                        "branch",
+                        "--base",
+                        "HEAD~1",
+                        "--codex-bin",
+                        codex,
+                        "--model",
+                        "proof-model",
+                        "--codex-no-fallback",
+                        "--engine-timeout-seconds",
+                        "20",
+                        "--status-output",
+                        str(status_path),
+                        "--no-web-search",
+                    ],
+                    repo,
+                    env,
+                )
+                require(result.returncode != 0, "disposable legacy-provider review unexpectedly succeeded")
+                require(status_path.is_file(), "legacy-provider review status was absent")
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                require(isinstance(status, dict), "legacy-provider review status was invalid")
+                require(
+                    status.get("reviewer_exit_code") is not None,
+                    "legacy-provider reviewer did not launch",
+                )
+                require(SYNTHETIC_KEY not in result.stderr, "synthetic key appeared in diagnostics")
+                return status, result
+
+            requests_before = len(ProofHandler.requests)
+            release_status, release_result = review(
+                release_helper,
+                scratch / "release-status.json",
+            )
+            candidate_status, candidate_result = review(
+                helper,
+                scratch / "candidate-status.json",
+            )
+            requests = ProofHandler.requests[requests_before:]
+            require(len(requests) >= 2, "legacy-provider reviews did not reach the endpoint")
+            require(all(valid for _path, valid in requests), "legacy provider changed the synthetic key")
+
+            print(f"linux={platform.platform()}")
+            print(f"codex={version.stdout.strip()}")
+            print(f"release_commit={RELEASE_COMMIT}")
+            print(f"release_reviewer_exit={release_status['reviewer_exit_code']}")
+            print(f"candidate_reviewer_exit={candidate_status['reviewer_exit_code']}")
+            print("empty_account_storage=true")
+            print("codex_api_key_unset=true")
+            print("legacy_provider_endpoint_received=true")
+            for label, result in (("release", release_result), ("candidate", candidate_result)):
+                diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
+                print(f"{label}_stderr=" + diagnostic)
+    finally:
+        server.shutdown()
+        server.server_close()
+        if legacy_path.exists():
+            removed = run(
+                ["sudo", "rm", "--", str(legacy_path)],
+                ROOT,
+                os.environ.copy(),
+            )
+            require(removed.returncode == 0 and not legacy_path.exists(), "legacy config cleanup failed")
+
+
+if __name__ == "__main__":
+    main()
