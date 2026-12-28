@@ -430,10 +430,10 @@ def main() -> None:
             )
             dual_home = scratch / "dual-account-home"
             dual_home.mkdir()
-            (dual_home / "config.toml").write_text(
-                'cli_auth_credentials_store = "auto"\n',
-                encoding="utf-8",
-            )
+            # Keep the operator preference unset: v0.12.0 stages an existing
+            # file account in that state, while the managed requirements below
+            # make the native reviewer's effective store `auto`.
+            (dual_home / "config.toml").write_text("", encoding="utf-8")
             dual_env = base_env.copy()
             dual_env["CODEX_HOME"] = str(dual_home)
             dual_env["CODEX_AUTHAPI_BASE_URL"] = f"http://127.0.0.1:{port}"
