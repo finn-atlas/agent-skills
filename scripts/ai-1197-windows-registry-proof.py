@@ -257,10 +257,29 @@ def main() -> None:
                     and SYNTHETIC_PROVIDER_KEY not in diagnostic,
                     f"synthetic key appeared in {scenario} diagnostics",
                 )
+                print(
+                    scenario.replace(" ", "_")
+                    + "_stderr="
+                    + result.stderr[-2000:].replace(str(scratch), "<scratch>")
+                )
                 return ProofHandler.authorization_headers[before_headers:]
 
             system_config.write_text(
-                "[features]\nsecret_auth_storage = false\n",
+                "\n".join((
+                    'model_provider = "gateway"',
+                    "",
+                    "[features]",
+                    "secret_auth_storage = false",
+                    "",
+                    "[model_providers.gateway]",
+                    'name = "AI-1197 registry keyring provider"',
+                    f'base_url = "http://127.0.0.1:{port}/v1"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = true",
+                    "request_max_retries = 0",
+                    "stream_max_retries = 0",
+                    "",
+                )),
                 encoding="utf-8",
             )
             requirements_path.write_text(
@@ -316,6 +335,10 @@ def main() -> None:
                 "candidate registry keyring account changed",
             )
 
+            system_config.write_text(
+                "[features]\nsecret_auth_storage = false\n",
+                encoding="utf-8",
+            )
             requirements_path.write_text('model_provider = "gateway"\n', encoding="utf-8")
             provider_home = scratch / "provider-home"
             provider_home.mkdir()

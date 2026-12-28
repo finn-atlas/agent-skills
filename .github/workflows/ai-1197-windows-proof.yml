@@ -31,7 +31,9 @@ jobs:
         shell: pwsh
         run: |
           python scripts/ai-1197-windows-registry-proof.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ai-1197-windows-proof.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   linux-required-provider-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 10
