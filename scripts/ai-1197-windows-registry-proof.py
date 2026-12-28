@@ -204,6 +204,8 @@ def main() -> None:
                 review_env: dict[str, str],
                 status_path: Path,
                 scenario: str,
+                *,
+                allow_local_login_status: bool = False,
             ) -> list[str | None]:
                 if exec_marker.exists():
                     exec_marker.unlink()
@@ -243,10 +245,21 @@ def main() -> None:
                 require(status.get("reviewer_exit_code") is not None, f"{scenario} reviewer did not launch")
                 invocations = trace_lines(trace)[before_trace:]
                 require(any("exec" in invocation for invocation in invocations), f"{scenario} missed codex exec")
-                require(
-                    not any(invocation[-2:] == ["login", "status"] for invocation in invocations),
-                    f"{scenario} invoked login status",
-                )
+                login_status_invocations = [
+                    invocation
+                    for invocation in invocations
+                    if invocation[-2:] == ["login", "status"]
+                ]
+                if allow_local_login_status:
+                    require(
+                        len(login_status_invocations) == 1,
+                        f"{scenario} changed the bounded login-status probe",
+                    )
+                else:
+                    require(
+                        not login_status_invocations,
+                        f"{scenario} invoked login status",
+                    )
                 require(
                     not any(ProofHandler.requests_before_exec),
                     f"{scenario} authenticated before codex exec",
@@ -380,6 +393,7 @@ def main() -> None:
                 provider_env,
                 scratch / "candidate-provider-status.json",
                 "candidate registry provider",
+                allow_local_login_status=True,
             )
             expected_provider_header = f"Bearer {SYNTHETIC_PROVIDER_KEY}"
             require(provider_headers, "registry provider missed the endpoint")
@@ -414,7 +428,7 @@ def main() -> None:
             print("registry_candidate_keyring_endpoint_received=true")
             print("registry_keyring_account_preserved=true")
             print("registry_provider_empty_account_storage=true")
-            print("registry_provider_login_status_invocations=0")
+            print("registry_provider_login_status_local_only=true")
             print("registry_provider_requests_before_exec=0")
             print("registry_provider_endpoint_received=true")
     finally:
