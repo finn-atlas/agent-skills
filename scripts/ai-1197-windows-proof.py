@@ -207,6 +207,9 @@ def main() -> None:
         keyring_env = env.copy()
         keyring_env["CODEX_HOME"] = str(keyring_home)
         keyring_env.pop("OPENAI_API_KEY", None)
+        decoy_program_data = scratch / "decoy-program-data"
+        decoy_program_data.mkdir()
+        keyring_env["ProgramData"] = str(decoy_program_data)
         seeded = run(
             [codex, "login", "--with-api-key"],
             repo,
@@ -337,6 +340,7 @@ def main() -> None:
         provider_env["CODEX_HOME"] = str(provider_home)
         provider_env.pop("CODEX_API_KEY", None)
         provider_env["OPENAI_API_KEY"] = SYNTHETIC_KEY
+        provider_env["ProgramData"] = str(decoy_program_data)
         provider_login = run([codex, "login", "status"], repo, provider_env)
         provider_login_lines = [
             line.strip()
@@ -377,6 +381,7 @@ def main() -> None:
         print(f"release_keyring_reviewer_exit={release_status['reviewer_exit_code']}")
         print(f"candidate_keyring_reviewer_exit={candidate_status['reviewer_exit_code']}")
         print("keyring_account_preserved=true")
+        print("known_folder_ignores_program_data_environment=true")
         print(f"system_provider_reviewer_exit={provider_status['reviewer_exit_code']}")
         print("system_provider_empty_account=true")
         print("system_provider_codex_api_key_unset=true")
