@@ -70,7 +70,13 @@ def icacls(path: Path, env: dict[str, str], *arguments: str) -> str:
 
 def main() -> None:
     require(os.name == "nt", "native Windows is required")
-    require(sys.version_info[:3] == (3, 11, 9), "Python 3.11.9 is required")
+    expected_version = tuple(
+        int(part) for part in os.environ["AI1197_PYTHON_VERSION"].split(".")
+    )
+    require(
+        sys.version_info[:3] == expected_version,
+        "the selected legacy Python version is required",
+    )
     codex = shutil.which("codex")
     require(codex is not None, "codex executable is unavailable")
     base_env = os.environ.copy()
@@ -194,7 +200,7 @@ def main() -> None:
             require(
                 "builtin\\users" in control_acl.lower()
                 and "(i)" in control_acl.lower(),
-                "Python 3.11.9 control directory did not inherit the shared Users ACL",
+                "legacy Python control directory did not inherit the shared Users ACL",
             )
             trace = scratch / "wrapper-trace.jsonl"
             exec_marker = scratch / "exec-started"
@@ -228,81 +234,152 @@ def main() -> None:
                 encoding="utf-8",
             )
             helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
-            status_path = scratch / "status.json"
-            review_env = env.copy()
-            review_env["TEMP"] = str(shared_temp)
-            review_env["TMP"] = str(shared_temp)
             ProofHandler.exec_marker = exec_marker
-            result = run(
-                [
-                    sys.executable,
-                    str(helper),
-                    "--mode",
-                    "branch",
-                    "--base",
-                    "HEAD~1",
-                    "--codex-bin",
-                    str(wrapper),
-                    "--model",
-                    "proof-model",
-                    "--codex-no-fallback",
-                    "--engine-timeout-seconds",
-                    "20",
-                    "--status-output",
-                    str(status_path),
-                    "--no-web-search",
-                ],
-                repo,
-                review_env,
-            )
-            require(result.returncode != 0, "disposable review unexpectedly succeeded")
-            require(status_path.is_file(), "review status was absent")
-            status = json.loads(status_path.read_text(encoding="utf-8"))
-            require(status.get("reviewer_exit_code") is not None, "native reviewer did not launch")
-            invocations = [
-                json.loads(line)
-                for line in trace.read_text(encoding="utf-8").splitlines()
-            ]
-            require(
-                not any(entry["args"][-2:] == ["login", "status"] for entry in invocations),
-                "legacy Windows path ran the credential-bearing login probe",
-            )
-            require(
-                any("exec" in entry["args"] for entry in invocations),
-                "legacy Windows path did not preserve native Codex execution",
-            )
-            require(
-                all(entry["probe_homes"] == 0 and entry["probe_auth"] == 0 for entry in invocations),
-                "legacy Windows path staged probe credentials in shared temporary storage",
-            )
-            require(ProofHandler.authorization_headers, "native Codex did not reach the endpoint")
-            require(
-                all(
-                    header == f"Bearer {SYNTHETIC_KEY}"
-                    for header in ProofHandler.authorization_headers
-                ),
-                "native Codex changed the file account",
-            )
-            require(
-                not any(ProofHandler.requests_before_exec),
-                "the endpoint received a request before native Codex execution",
-            )
+
+            def review(codex_home: Path, status_name: str) -> subprocess.CompletedProcess[str]:
+                review_env = env.copy()
+                review_env["CODEX_HOME"] = str(codex_home)
+                review_env["TEMP"] = str(shared_temp)
+                review_env["TMP"] = str(shared_temp)
+                status_path = scratch / status_name
+                if exec_marker.exists():
+                    exec_marker.unlink()
+                trace_before = len(trace.read_text(encoding="utf-8").splitlines()) if trace.exists() else 0
+                requests_before = len(ProofHandler.authorization_headers)
+                pre_exec_before = len(ProofHandler.requests_before_exec)
+                result = run(
+                    [
+                        sys.executable,
+                        str(helper),
+                        "--mode",
+                        "branch",
+                        "--base",
+                        "HEAD~1",
+                        "--codex-bin",
+                        str(wrapper),
+                        "--model",
+                        "proof-model",
+                        "--codex-no-fallback",
+                        "--engine-timeout-seconds",
+                        "20",
+                        "--status-output",
+                        str(status_path),
+                        "--no-web-search",
+                    ],
+                    repo,
+                    review_env,
+                )
+                require(result.returncode != 0, "disposable review unexpectedly succeeded")
+                require(status_path.is_file(), "review status was absent")
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+                require(
+                    status.get("reviewer_exit_code") is not None,
+                    "native reviewer did not launch",
+                )
+                invocations = [
+                    json.loads(line)
+                    for line in trace.read_text(encoding="utf-8").splitlines()[trace_before:]
+                ]
+                require(
+                    not any(
+                        entry["args"][-2:] == ["login", "status"]
+                        for entry in invocations
+                    ),
+                    "legacy Windows path ran the credential-bearing login probe",
+                )
+                require(
+                    any("exec" in entry["args"] for entry in invocations),
+                    "legacy Windows path did not preserve native Codex execution",
+                )
+                require(
+                    all(
+                        entry["probe_homes"] == 0 and entry["probe_auth"] == 0
+                        for entry in invocations
+                    ),
+                    "legacy Windows path staged probe credentials in shared temporary storage",
+                )
+                headers = ProofHandler.authorization_headers[requests_before:]
+                require(headers, "native Codex did not reach the endpoint")
+                require(
+                    all(header == f"Bearer {SYNTHETIC_KEY}" for header in headers),
+                    "native Codex changed the file account",
+                )
+                require(
+                    not any(ProofHandler.requests_before_exec[pre_exec_before:]),
+                    "the endpoint received a request before native Codex execution",
+                )
+                return result
+
+            result = review(source_home, "status.json")
             require(auth_path.read_bytes() == auth_before, "source auth bytes changed")
             require(
                 not list(shared_temp.rglob("probe-codex-home/auth.json")),
                 "probe credential copy survived review cleanup",
             )
+            symlink_target_home = scratch / "symlink-target-codex-home"
+            symlink_target_home.mkdir()
+            icacls(symlink_target_home, base_env, "/inheritance:r")
+            icacls(
+                symlink_target_home,
+                base_env,
+                "/grant:r",
+                f"*{user_sid}:(OI)(CI)F",
+            )
+            symlink_target_env = env.copy()
+            symlink_target_env["CODEX_HOME"] = str(symlink_target_home)
+            symlink_seeded = run(
+                [
+                    codex,
+                    "-c",
+                    "features.secret_auth_storage=false",
+                    "-c",
+                    'cli_auth_credentials_store="file"',
+                    "login",
+                    "--with-api-key",
+                ],
+                repo,
+                symlink_target_env,
+                input_text=SYNTHETIC_KEY,
+            )
+            require(symlink_seeded.returncode == 0, "symlink target account could not be seeded")
+            symlink_target_auth = symlink_target_home / "auth.json"
+            require(symlink_target_auth.is_file(), "symlink target account was not written")
+            symlink_auth_before = symlink_target_auth.read_bytes()
+            symlink_home = scratch / "symlink-codex-home"
+            symlink_home.mkdir()
+            icacls(symlink_home, base_env, "/inheritance:r")
+            icacls(
+                symlink_home,
+                base_env,
+                "/grant:r",
+                f"*{user_sid}:(OI)(CI)F",
+            )
+            symlink_auth = symlink_home / "auth.json"
+            symlink_auth.symlink_to(symlink_target_auth)
+            require(symlink_auth.is_symlink(), "existing file account symlink was unavailable")
+            symlink_result = review(symlink_home, "symlink-status.json")
+            require(symlink_auth.is_symlink(), "existing file account symlink changed")
+            require(
+                symlink_target_auth.read_bytes() == symlink_auth_before,
+                "symlink target auth bytes changed",
+            )
             diagnostic = (result.stdout + result.stderr)[-3000:].replace(
                 SYNTHETIC_KEY, "<redacted>",
-            ).replace(str(scratch), "<scratch>")
+            ).replace(str(scratch), "<scratch>") + (
+                symlink_result.stdout + symlink_result.stderr
+            )[-3000:].replace(SYNTHETIC_KEY, "<redacted>").replace(
+                str(scratch), "<scratch>",
+            )
             require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in diagnostics")
-            print("python_version=3.11.9")
+            print("python_version=" + ".".join(map(str, expected_version)))
             print("codex_version=0.164.0")
             print("shared_users_acl_inherited=true")
             print("probe_auth_staged=false")
             print("native_exec_started=true")
             print("pre_exec_requests=0")
             print("source_auth_unchanged=true")
+            print("symlink_native_exec=true")
+            print("symlink_auth_unchanged=true")
             print("endpoint_received=true")
     finally:
         server.shutdown()

@@ -34,9 +34,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ai-1197-windows-proof.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-  windows-py311-acl-proof:
+  windows-legacy-acl-proof:
+    name: windows-legacy-acl-proof (Python ${{ matrix.python }})
     runs-on: windows-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11.9', '3.12.3']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -44,13 +49,15 @@ jobs:
           node-version: '26.15.1'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11.9'
+          python-version: ${{ matrix.python }}
       - name: Install native Codex CLI
         shell: pwsh
         run: npm install --global --ignore-scripts --no-audit --no-fund @openai/codex@0.164.0
       - name: Prove legacy Windows ACL behavior
         shell: pwsh
-        run: python scripts/ai-1197-windows-py311-acl-proof.py
+        env:
+          AI1197_PYTHON_VERSION: ${{ matrix.python }}
+        run: python scripts/ai-1197-windows-legacy-acl-proof.py
   linux-required-provider-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 10
