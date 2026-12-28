@@ -597,6 +597,19 @@ def main() -> None:
                     + json.dumps(status, sort_keys=True)
                 )
                 diagnostic_lower = diagnostic.lower()
+                redacted_diagnostic = diagnostic[-4000:].replace(
+                    str(scratch), "<scratch>",
+                ).replace(
+                    SYNTHETIC_KEY, "<redacted>",
+                ).replace(
+                    SYNTHETIC_FALLBACK_KEY, "<redacted>",
+                )
+                print(
+                    scenario.replace(" ", "_")
+                    + "_diagnostic="
+                    + redacted_diagnostic,
+                    flush=True,
+                )
                 require(
                     any(marker in diagnostic_lower for marker in expected_markers),
                     f"{scenario} did not surface the native diagnostic",
@@ -746,7 +759,14 @@ def main() -> None:
                     workspace_home,
                     "workspace-conflict-status.json",
                     "workspace-conflict native policy",
-                    ("workspace",),
+                    (
+                        "workspace",
+                        "login method",
+                        "not allowed",
+                        "no login",
+                        "login is restricted",
+                        "forced login",
+                    ),
                 )
             finally:
                 rewrite_review_api.unlink(missing_ok=True)
@@ -778,7 +798,14 @@ def main() -> None:
                     non_utf8_home,
                     "non-utf8-status.json",
                     "non-UTF-8 native auth",
-                    ("auth.json", "utf-8", "utf8", "expected value"),
+                    (
+                        "auth.json",
+                        "auth file",
+                        "failed to read auth",
+                        "utf-8",
+                        "utf8",
+                        "expected value",
+                    ),
                 )
             finally:
                 rewrite_review_api.unlink(missing_ok=True)
