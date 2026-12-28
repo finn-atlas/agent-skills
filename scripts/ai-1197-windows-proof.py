@@ -231,7 +231,10 @@ def main() -> None:
         release_helper = scratch / "autoreview-v0.12.0"
         release_helper.write_text(release_source.stdout, encoding="utf-8")
 
-        def keyring_review(helper_path: Path, status_path: Path) -> dict[str, object]:
+        def keyring_review(
+            helper_path: Path,
+            status_path: Path,
+        ) -> tuple[dict[str, object], subprocess.CompletedProcess[str]]:
             result = run(
                 [
                     sys.executable,
@@ -259,19 +262,23 @@ def main() -> None:
             status = json.loads(status_path.read_text(encoding="utf-8"))
             require(isinstance(status, dict), "keyring review status was invalid")
             require(status.get("reviewer_exit_code") is not None, "keyring reviewer did not launch")
-            return status
+            return status, result
 
         requests_before_keyring = len(ProofHandler.requests)
-        release_status = keyring_review(
+        release_status, release_result = keyring_review(
             release_helper,
             scratch / "release-keyring-status.json",
         )
-        candidate_status = keyring_review(
+        candidate_status, candidate_result = keyring_review(
             helper,
             scratch / "candidate-keyring-status.json",
         )
         print("release_keyring_status=" + json.dumps(release_status, sort_keys=True))
         print("candidate_keyring_status=" + json.dumps(candidate_status, sort_keys=True))
+        for label, result in (("release", release_result), ("candidate", candidate_result)):
+            diagnostic = result.stderr[-4000:]
+            require(SYNTHETIC_KEY not in diagnostic, "synthetic key appeared in keyring diagnostic")
+            print(f"{label}_keyring_stderr=" + diagnostic.replace(str(scratch), "<scratch>"))
         keyring_requests = ProofHandler.requests[requests_before_keyring:]
         require(len(keyring_requests) >= 2, "keyring reviews did not reach the endpoint")
         require(all(valid for _path, valid in keyring_requests), "keyring account changed")
