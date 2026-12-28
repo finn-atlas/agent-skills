@@ -316,9 +316,24 @@ def main() -> None:
         require(all(valid for _path, valid in keyring_requests), "keyring account changed")
 
         system_config_path.write_text(
-            'cli_auth_credentials_store = "keyring"\n'
-            "[features]\n"
-            "secret_auth_storage = false\n",
+            "\n".join(
+                [
+                    'model_provider = "openai"',
+                    'cli_auth_credentials_store = "keyring"',
+                    "",
+                    "[features]",
+                    "secret_auth_storage = false",
+                    "",
+                    "[model_providers.openai]",
+                    'name = "AI-1197 file provider"',
+                    f'base_url = "http://127.0.0.1:{port}/v1"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = true",
+                    "request_max_retries = 0",
+                    "stream_max_retries = 0",
+                    "",
+                ]
+            ),
             encoding="utf-8",
         )
         file_home = scratch / "file-codex-home"
@@ -327,7 +342,6 @@ def main() -> None:
         file_env["CODEX_HOME"] = str(file_home)
         file_env.pop("CODEX_API_KEY", None)
         file_env.pop("OPENAI_API_KEY", None)
-        file_env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
         file_env["ProgramData"] = str(decoy_program_data)
         file_seeded = run(
             [codex, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],

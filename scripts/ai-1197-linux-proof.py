@@ -140,7 +140,9 @@ def main() -> None:
                 "second commit failed",
             )
 
-            login = run([codex, "login", "status"], repo, env)
+            login_env = env.copy()
+            login_env.pop("OPENAI_API_KEY", None)
+            login = run([codex, "login", "status"], repo, login_env)
             login_lines = [
                 line.strip()
                 for line in (login.stdout + "\n" + login.stderr).splitlines()
