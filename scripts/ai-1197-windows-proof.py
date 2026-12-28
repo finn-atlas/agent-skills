@@ -655,6 +655,9 @@ def main() -> None:
             )
             require(fallback is not None, "configured link-failure fallback was unavailable")
             helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = deny_runtime_link
+            helper_module["run_codex"].__globals__["codex_subscription_login_missing"] = (
+                lambda *_args, **_kwargs: True
+            )
             helper_module["run_codex"].__globals__["codex_command"] = record_fallback_start
             sys.argv = [
                 str(helper), "--mode", "branch", "--base", "HEAD~1",
@@ -668,6 +671,7 @@ def main() -> None:
             require(fallback_output == "clean", "configured fallback did not start")
         finally:
             helper_module["run_codex"].__globals__["prepare_codex_runtime_auth"] = original_prepare
+            helper_module["run_codex"].__globals__["codex_subscription_login_missing"] = original_login_missing
             sys.argv = old_argv
             os.environ.clear()
             os.environ.update(old_environment)
