@@ -97,14 +97,6 @@ def main() -> None:
                 "",
             ]
         )
-        written = run(
-            ["sudo", "tee", str(legacy_path)],
-            ROOT,
-            os.environ.copy(),
-            input_text=legacy_config,
-        )
-        require(written.returncode == 0 and legacy_path.is_file(), "legacy config was not written")
-
         with tempfile.TemporaryDirectory(prefix="ai-1197-linux-proof-") as scratch_text:
             scratch = Path(scratch_text)
             codex_home = scratch / "empty-codex-home"
@@ -151,6 +143,16 @@ def main() -> None:
             require(
                 login.returncode == 1 and login_lines == ["Not logged in"],
                 "account storage was not empty",
+            )
+            written = run(
+                ["sudo", "tee", str(legacy_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=legacy_config,
+            )
+            require(
+                written.returncode == 0 and legacy_path.is_file(),
+                "legacy config was not written",
             )
 
             release_source = run(

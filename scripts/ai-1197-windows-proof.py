@@ -315,6 +315,21 @@ def main() -> None:
         require(len(keyring_requests) >= 2, "keyring reviews did not reach the endpoint")
         require(all(valid for _path, valid in keyring_requests), "keyring account changed")
 
+        file_home = scratch / "file-codex-home"
+        file_home.mkdir()
+        file_env = env.copy()
+        file_env["CODEX_HOME"] = str(file_home)
+        file_env.pop("CODEX_API_KEY", None)
+        file_env.pop("OPENAI_API_KEY", None)
+        file_env["ProgramData"] = str(decoy_program_data)
+        file_seeded = run(
+            [codex, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],
+            repo,
+            file_env,
+            input_text=SYNTHETIC_KEY,
+        )
+        require(file_seeded.returncode == 0, "file account could not be seeded")
+        require((file_home / "auth.json").is_file(), "file account was not written")
         system_config_path.write_text(
             "\n".join(
                 [
@@ -336,21 +351,6 @@ def main() -> None:
             ),
             encoding="utf-8",
         )
-        file_home = scratch / "file-codex-home"
-        file_home.mkdir()
-        file_env = env.copy()
-        file_env["CODEX_HOME"] = str(file_home)
-        file_env.pop("CODEX_API_KEY", None)
-        file_env.pop("OPENAI_API_KEY", None)
-        file_env["ProgramData"] = str(decoy_program_data)
-        file_seeded = run(
-            [codex, "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],
-            repo,
-            file_env,
-            input_text=SYNTHETIC_KEY,
-        )
-        require(file_seeded.returncode == 0, "file account could not be seeded")
-        require((file_home / "auth.json").is_file(), "file account was not written")
         keyring_status = run([codex, "login", "status"], repo, file_env)
         keyring_lines = [
             line.strip()
