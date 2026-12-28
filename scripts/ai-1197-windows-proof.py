@@ -373,6 +373,7 @@ def main() -> None:
         api_env["CODEX_API_KEY"] = SYNTHETIC_API_KEY
         api_status_path = scratch / "api-override-status.json"
         api_requests_before = len(ProofHandler.requests)
+        api_methods_before = len(ProofHandler.request_methods)
         api_result = run(
             [*helper_command, "--status-output", str(api_status_path)],
             repo,
@@ -383,8 +384,23 @@ def main() -> None:
         api_status = json.loads(api_status_path.read_text(encoding="utf-8"))
         require(api_status.get("reviewer_exit_code") is not None, "API override reviewer did not launch")
         api_requests = ProofHandler.requests[api_requests_before:]
+        api_methods = ProofHandler.request_methods[api_methods_before:]
+        api_headers = ProofHandler.authorization_headers[api_methods_before:]
         require(api_requests, "API override reviewer did not reach the endpoint")
-        require(all(valid for _path, valid in api_requests), "API override changed the synthetic key")
+        require(
+            any(
+                method == "POST" and valid
+                for method, (_path, valid) in zip(api_methods, api_requests, strict=True)
+            ),
+            "API override did not use the synthetic key",
+        )
+        require(
+            all(
+                method != "GET" or header is None
+                for method, header in zip(api_methods, api_headers, strict=True)
+            ),
+            "API override probe sent a credential",
+        )
         require(
             SYNTHETIC_API_KEY not in api_result.stdout + api_result.stderr,
             "synthetic API key appeared in diagnostics",
