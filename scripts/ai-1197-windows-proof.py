@@ -175,6 +175,7 @@ def main() -> None:
         keyring_exec_marker = scratch / "system-keyring-exec-started"
         force_login_success = scratch / "force-login-success"
         force_login_missing = scratch / "force-login-missing"
+        rewrite_review_api = scratch / "rewrite-review-api"
         wrapper_script = scratch / "codex-proof-wrapper.py"
         wrapper_script.write_text(
             "\n".join((
@@ -189,7 +190,9 @@ def main() -> None:
                 f"keyring_exec_marker = Path({json.dumps(str(keyring_exec_marker))})",
                 f"force_login_success = Path({json.dumps(str(force_login_success))})",
                 f"force_login_missing = Path({json.dumps(str(force_login_missing))})",
+                f"rewrite_review_api = Path({json.dumps(str(rewrite_review_api))})",
                 f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
+                f"local_review_api = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
                 "with trace.open('a', encoding='utf-8') as output:",
                 "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
                 "if 'exec' in sys.argv[1:]:",
@@ -205,7 +208,11 @@ def main() -> None:
                 "environment = os.environ.copy()",
                 "if sys.argv[-2:] == ['login', 'status']:",
                 "    environment['CODEX_AUTHAPI_BASE_URL'] = authapi",
-                "result = subprocess.run([codex, *sys.argv[1:]], stdin=sys.stdin.buffer, "
+                "arguments = list(sys.argv[1:])",
+                "if rewrite_review_api.exists() and 'exec' in arguments:",
+                "    arguments = [local_review_api if argument.startswith('model_providers.review_api.base_url=') else argument for argument in arguments]",
+                "    arguments[:0] = ['-c', 'model_providers.review_api.request_max_retries=0', '-c', 'model_providers.review_api.stream_max_retries=0']",
+                "result = subprocess.run([codex, *arguments], stdin=sys.stdin.buffer, "
                 "stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, env=environment, check=False)",
                 "raise SystemExit(result.returncode)",
                 "",
@@ -1116,11 +1123,9 @@ def main() -> None:
                 "",
                 "[model_providers.review_api]",
                 'name = "AI-1197 policy-ineligible API fallback"',
-                f'base_url = "http://127.0.0.1:{port}/v1"',
+                'base_url = "https://api.openai.com/v1"',
                 'wire_api = "responses"',
                 "requires_openai_auth = false",
-                "request_max_retries = 0",
-                "stream_max_retries = 0",
                 "",
                 "[model_providers.review_api.auth]",
                 f"command = {json.dumps(str(fallback_token_command))}",
@@ -1154,9 +1159,9 @@ def main() -> None:
         try:
             os.environ.clear()
             os.environ.update(excluded_api_env)
-            for module, label, route_required in (
-                (release_module, "v0.12.0", False),
-                (helper_module, "candidate", True),
+            for module, label in (
+                (release_module, "v0.12.0"),
+                (helper_module, "candidate"),
             ):
                 try:
                     fallback = module["load_codex_auth_fallback_route"](
@@ -1166,8 +1171,7 @@ def main() -> None:
                     raise RuntimeError(
                         f"{label} fallback validation failed: {exc}"
                     ) from None
-                if route_required:
-                    require(fallback is not None, f"{label} fallback was unavailable")
+                require(fallback is not None, f"{label} fallback was unavailable")
                 print(
                     f"policy_excluded_{label}_route={str(fallback is not None).lower()}",
                     flush=True,
@@ -1303,19 +1307,23 @@ def main() -> None:
             )
             return result
 
-        policy_excluded_fallback_review(
-            release_helper,
-            scratch / "release-excluded-api-fallback-status.json",
-            "v0.12.0 excluded API fallback",
-            expect_fallback=False,
-        )
-        print("policy_excluded_release_link_failure=true", flush=True)
-        policy_excluded_fallback_review(
-            helper,
-            scratch / "candidate-excluded-api-fallback-status.json",
-            "candidate excluded API fallback",
-            expect_fallback=True,
-        )
+        rewrite_review_api.write_text("enabled", encoding="utf-8")
+        try:
+            policy_excluded_fallback_review(
+                release_helper,
+                scratch / "release-excluded-api-fallback-status.json",
+                "v0.12.0 excluded API fallback",
+                expect_fallback=True,
+            )
+            print("policy_excluded_release_fallback=true", flush=True)
+            policy_excluded_fallback_review(
+                helper,
+                scratch / "candidate-excluded-api-fallback-status.json",
+                "candidate excluded API fallback",
+                expect_fallback=True,
+            )
+        finally:
+            rewrite_review_api.unlink(missing_ok=True)
         print("policy_excluded_candidate_fallback=true", flush=True)
         require(
             excluded_auth_path.read_bytes() == excluded_auth_before,
@@ -1424,7 +1432,7 @@ def main() -> None:
         print("managed_auto_keyring_record_preserved=true")
         print("policy_excluded_file_api_login=true")
         print("policy_excluded_fallback_preflight_http_requests=0")
-        print("policy_excluded_fallback_release_link_failure=true")
+        print("policy_excluded_fallback_release_endpoint_received=true")
         print("policy_excluded_fallback_candidate_endpoint_received=true")
         print("policy_excluded_fallback_auth_bytes_unchanged=true")
         print("policy_excluded_fallback_windows_link_denied=true")
