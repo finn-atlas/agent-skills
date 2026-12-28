@@ -349,15 +349,9 @@ def main() -> None:
             )
 
             system_config.write_text(
-                "[features]\nsecret_auth_storage = false\n",
-                encoding="utf-8",
-            )
-            requirements_path.write_text('model_provider = "gateway"\n', encoding="utf-8")
-            provider_home = scratch / "provider-home"
-            provider_home.mkdir()
-            (provider_home / "config.toml").write_text(
                 "\n".join((
-                    'cli_auth_credentials_store = "file"',
+                    "[features]",
+                    "secret_auth_storage = false",
                     "",
                     "[model_providers.gateway]",
                     'name = "AI-1197 registry provider"',
@@ -369,6 +363,13 @@ def main() -> None:
                     "stream_max_retries = 0",
                     "",
                 )),
+                encoding="utf-8",
+            )
+            requirements_path.write_text('model_provider = "gateway"\n', encoding="utf-8")
+            provider_home = scratch / "provider-home"
+            provider_home.mkdir()
+            (provider_home / "config.toml").write_text(
+                'cli_auth_credentials_store = "file"\n',
                 encoding="utf-8",
             )
             provider_env = base_env.copy()
