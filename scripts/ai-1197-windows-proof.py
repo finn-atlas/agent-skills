@@ -247,6 +247,8 @@ def main() -> None:
                     codex,
                     "--model",
                     "proof-model",
+                    "--codex-config",
+                    f'model_providers.openai.base_url="http://127.0.0.1:{port}/v1"',
                     "--codex-no-fallback",
                     "--engine-timeout-seconds",
                     "20",
