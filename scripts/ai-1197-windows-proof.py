@@ -270,6 +270,8 @@ def main() -> None:
             helper,
             scratch / "candidate-keyring-status.json",
         )
+        print("release_keyring_status=" + json.dumps(release_status, sort_keys=True))
+        print("candidate_keyring_status=" + json.dumps(candidate_status, sort_keys=True))
         keyring_requests = ProofHandler.requests[requests_before_keyring:]
         require(len(keyring_requests) >= 2, "keyring reviews did not reach the endpoint")
         require(all(valid for _path, valid in keyring_requests), "keyring account changed")
