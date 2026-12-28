@@ -49,14 +49,18 @@ jobs:
           npm install --global --ignore-scripts --no-audit --no-fund @openai/codex@0.164.0
           native=$(find "$(npm root --global)/@openai/codex/node_modules" -type f -path '*/bin/codex' -print -quit)
           test -n "$native"
-          sudo install -m 0755 "$native" /usr/local/bin/codex-ai1197
+          sudo install -m 0755 "$native" /usr/local/bin/codex
       - name: Prove required-provider precedence
+        env:
+          AI1197_CODEX: /usr/local/bin/codex
         run: python scripts/ai-1197-linux-proof.py
   macos-policy-proof:
     runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch pinned v0.12.0 release
+        run: git fetch --no-tags --depth=1 https://github.com/openclaw/agent-skills.git f81a09ec6fc064dbdd8e3fd0da4f95efd0578857
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26.15.1'

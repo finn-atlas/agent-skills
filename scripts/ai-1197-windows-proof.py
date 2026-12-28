@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 
@@ -169,6 +170,8 @@ def main() -> None:
 
         invocation_trace = scratch / "signed-out-invocations.jsonl"
         keyring_exec_marker = scratch / "system-keyring-exec-started"
+        force_login_success = scratch / "force-login-success"
+        force_login_missing = scratch / "force-login-missing"
         wrapper_script = scratch / "codex-proof-wrapper.py"
         wrapper_script.write_text(
             "\n".join((
@@ -177,14 +180,25 @@ def main() -> None:
                 "from pathlib import Path",
                 "import subprocess",
                 "import sys",
+                "import time",
                 f"codex = {json.dumps(codex)}",
                 f"trace = Path({json.dumps(str(invocation_trace))})",
                 f"keyring_exec_marker = Path({json.dumps(str(keyring_exec_marker))})",
+                f"force_login_success = Path({json.dumps(str(force_login_success))})",
+                f"force_login_missing = Path({json.dumps(str(force_login_missing))})",
                 f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
                 "with trace.open('a', encoding='utf-8') as output:",
                 "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
                 "if 'exec' in sys.argv[1:]:",
                 "    keyring_exec_marker.write_text('started', encoding='utf-8')",
+                "if sys.argv[-2:] == ['login', 'status'] and force_login_success.exists():",
+                "    time.sleep(1)",
+                "    print('Logged in using ChatGPT')",
+                "    raise SystemExit(0)",
+                "if sys.argv[-2:] == ['login', 'status'] and force_login_missing.exists():",
+                "    time.sleep(1)",
+                "    print('Not logged in', file=sys.stderr)",
+                "    raise SystemExit(1)",
                 "environment = os.environ.copy()",
                 "if sys.argv[-2:] == ['login', 'status']:",
                 "    environment['CODEX_AUTHAPI_BASE_URL'] = authapi",
@@ -533,6 +547,55 @@ def main() -> None:
         )
         link_env = signed_out_env.copy()
         link_env["CODEX_HOME"] = str(link_home)
+
+        def run_with_runtime_link_denied(
+            command: list[str], command_env: dict[str, str],
+        ) -> subprocess.CompletedProcess[str]:
+            principal_result = run(["whoami"], ROOT, os.environ.copy())
+            require(principal_result.returncode == 0, "Windows principal was unavailable")
+            principal = principal_result.stdout.strip()
+            require(bool(principal), "Windows principal was empty")
+            temp_root = Path(tempfile.gettempdir())
+            existing = set(temp_root.glob("autoreview-codex-runtime.*"))
+            ready = threading.Event()
+            stop = threading.Event()
+            denied_homes: list[Path] = []
+
+            def deny_link_creation() -> None:
+                while not stop.is_set():
+                    for runtime_path in temp_root.glob("autoreview-codex-runtime.*"):
+                        runtime_home = runtime_path / "codex-home"
+                        if runtime_path in existing or runtime_home in denied_homes:
+                            continue
+                        if not runtime_home.is_dir():
+                            continue
+                        denied = run(
+                            ["icacls", str(runtime_home), "/deny", f"{principal}:(WD)"],
+                            ROOT,
+                            os.environ.copy(),
+                        )
+                        if denied.returncode == 0:
+                            denied_homes.append(runtime_home)
+                            ready.set()
+                    time.sleep(0.01)
+
+            worker = threading.Thread(target=deny_link_creation, daemon=True)
+            worker.start()
+            try:
+                result = run(command, repo, command_env)
+            finally:
+                stop.set()
+                worker.join(timeout=5)
+                for runtime_home in denied_homes:
+                    if runtime_home.exists():
+                        run(
+                            ["icacls", str(runtime_home), "/remove:d", principal],
+                            ROOT,
+                            os.environ.copy(),
+                        )
+            require(ready.is_set(), "Windows runtime link denial was not applied")
+            return result
+
         old_argv = sys.argv
         old_environment = os.environ.copy()
         original_prepare = helper_module["prepare_codex_runtime_auth"]
@@ -635,6 +698,54 @@ def main() -> None:
             os.environ.update(old_environment)
         require(link_attempted, "selected file route did not attempt the credential link")
         require(not reviewer_started, "credential-link failure changed the selected route")
+
+        force_login_success.write_text("selected", encoding="utf-8")
+        actual_selected_status_path = scratch / "actual-link-selected-status.json"
+        actual_selected_command = list(helper_command)
+        actual_selected_command[actual_selected_command.index(codex)] = str(wrapper)
+        actual_selected_command.extend([
+            "--status-output", str(actual_selected_status_path),
+        ])
+        actual_selected = run_with_runtime_link_denied(
+            actual_selected_command,
+            link_env,
+        )
+        force_login_success.unlink()
+        actual_selected_text = actual_selected.stdout + actual_selected.stderr
+        require(
+            actual_selected.returncode != 0
+            and "unable to isolate Codex file authentication" in actual_selected_text,
+            "actual Windows link denial did not preserve the selected file route",
+        )
+
+        force_login_missing.write_text("fallback", encoding="utf-8")
+        actual_fallback_status_path = scratch / "actual-link-fallback-status.json"
+        actual_fallback_command = [
+            value for value in helper_command if value != "--codex-no-fallback"
+        ]
+        actual_fallback_command[actual_fallback_command.index(codex)] = str(wrapper)
+        actual_fallback_command.extend([
+            "--status-output", str(actual_fallback_status_path),
+        ])
+        actual_fallback = run_with_runtime_link_denied(
+            actual_fallback_command,
+            link_env,
+        )
+        force_login_missing.unlink()
+        require(actual_fallback.returncode != 0, "disposable fallback review unexpectedly succeeded")
+        require(actual_fallback_status_path.is_file(), "actual fallback status was absent")
+        actual_fallback_status = json.loads(
+            actual_fallback_status_path.read_text(encoding="utf-8")
+        )
+        require(
+            actual_fallback_status.get("reviewer_exit_code") is not None,
+            "actual Windows link denial blocked the configured fallback",
+        )
+        require(
+            "unable to isolate Codex file authentication"
+            not in actual_fallback.stdout + actual_fallback.stderr,
+            "actual fallback attempted the denied credential link",
+        )
 
         requirements_path.write_text(
             "\n".join(
@@ -1044,6 +1155,9 @@ def main() -> None:
         print("managed_api_disagreement_reached_codex_exec=true")
         print("missing_login_fallback_before_link=true")
         print("credential_link_failure_preserved_route=true")
+        print("actual_windows_link_permission_denied=true")
+        print("actual_link_denial_fallback_started=true")
+        print("actual_link_denial_selected_route_stopped=true")
         print("empty_account_storage=true")
         print("managed_mixed_case_env_key=true")
         print("shipped_helper_endpoint_received=true")

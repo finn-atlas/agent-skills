@@ -15,18 +15,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-linux-proof"
+SYNTHETIC_CODEX_KEY = "synthetic-ai-1197-linux-codex-proof"
 RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
 
 class ProofHandler(http.server.BaseHTTPRequestHandler):
     requests: list[tuple[str, bool]] = []
+    authorization_headers: list[str | None] = []
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
-        self.requests.append(
-            (self.path, self.headers.get("Authorization") == f"Bearer {SYNTHETIC_KEY}")
-        )
+        authorization = self.headers.get("Authorization")
+        self.authorization_headers.append(authorization)
+        self.requests.append((
+            self.path,
+            authorization in {
+                f"Bearer {SYNTHETIC_KEY}",
+                f"Bearer {SYNTHETIC_CODEX_KEY}",
+            },
+        ))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
         self.send_response(500)
         self.send_header("Content-Type", "application/json")
@@ -63,7 +71,7 @@ def require(condition: bool, message: str) -> None:
 
 def main() -> None:
     require(sys.platform == "linux", "native Linux is required")
-    codex = shutil.which("codex-ai1197") or shutil.which("codex")
+    codex = os.environ.get("AI1197_CODEX") or shutil.which("codex")
     require(codex is not None, "codex executable is unavailable")
     version = run([codex, "--version"], ROOT, os.environ.copy())
     require(version.returncode == 0 and "0.164.0" in version.stdout, "unexpected Codex version")
@@ -251,6 +259,48 @@ def main() -> None:
             require(len(requests) >= 2, "required-provider reviews did not reach the endpoint")
             require(all(valid for _path, valid in requests), "required provider changed the synthetic key")
 
+            removed = run(
+                ["sudo", "rm", "--", str(requirements_path)],
+                ROOT,
+                os.environ.copy(),
+            )
+            require(
+                removed.returncode == 0 and not requirements_path.exists(),
+                "requirements could not be cleared for managed API proof",
+            )
+            written = run(
+                ["sudo", "tee", str(legacy_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text='forced_login_method = "api"\n',
+            )
+            require(written.returncode == 0, "managed API policy was not written")
+            (codex_home / "config.toml").write_text(
+                'forced_login_method = "chatgpt"\n'
+                f'openai_base_url = "http://127.0.0.1:{port}/v1"\n',
+                encoding="utf-8",
+            )
+            managed_api_env = env.copy()
+            managed_api_env.pop("OPENAI_API_KEY", None)
+            managed_api_env["CODEX_API_KEY"] = SYNTHETIC_CODEX_KEY
+            managed_api_env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            requests_before_api = len(ProofHandler.authorization_headers)
+            managed_api_status, managed_api_result = review(
+                helper,
+                scratch / "managed-api-status.json",
+                managed_api_env,
+            )
+            api_headers = ProofHandler.authorization_headers[requests_before_api:]
+            require(api_headers, "managed API review did not reach the endpoint")
+            require(
+                all(header == f"Bearer {SYNTHETIC_CODEX_KEY}" for header in api_headers),
+                "managed API review changed the CODEX_API_KEY",
+            )
+            require(
+                SYNTHETIC_CODEX_KEY not in managed_api_result.stdout + managed_api_result.stderr,
+                "synthetic CODEX_API_KEY appeared in diagnostics",
+            )
+
             print(f"linux={platform.platform()}")
             print(f"codex={version.stdout.strip()}")
             print(f"release_commit={RELEASE_COMMIT}")
@@ -260,6 +310,9 @@ def main() -> None:
             print("codex_api_key_unset=true")
             print("required_provider_precedence=true")
             print("legacy_openai_provider_ignored=true")
+            print(f"managed_api_reviewer_exit={managed_api_status['reviewer_exit_code']}")
+            print("legacy_managed_api_overrode_operator_chatgpt=true")
+            print("managed_api_codex_key_endpoint_received=true")
             for label, result in (("release", release_result), ("candidate", candidate_result)):
                 diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
                 print(f"{label}_stderr=" + diagnostic)
