@@ -174,7 +174,24 @@ def main() -> None:
         )
         require(SYNTHETIC_KEY not in missing_text, "synthetic key appeared in diagnostics")
 
-        requirements_path.unlink()
+        requirements_path.write_text(
+            "\n".join(
+                [
+                    'model_provider = "gateway"',
+                    'allowed_model_providers = ["gateway"]',
+                    "",
+                    "[model_providers.gateway]",
+                    'name = "AI-1197 keyring gateway"',
+                    f'base_url = "http://127.0.0.1:{port}/v1"',
+                    'wire_api = "responses"',
+                    "requires_openai_auth = true",
+                    "request_max_retries = 0",
+                    "stream_max_retries = 0",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
         keyring_home = scratch / "keyring-codex-home"
         keyring_home.mkdir()
         keyring_config = keyring_home / "config.toml"
@@ -186,7 +203,6 @@ def main() -> None:
         )
         keyring_env = env.copy()
         keyring_env["CODEX_HOME"] = str(keyring_home)
-        keyring_env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
         keyring_env.pop("OPENAI_API_KEY", None)
         seeded = run(
             [codex, "login", "--with-api-key"],
@@ -247,8 +263,6 @@ def main() -> None:
                     codex,
                     "--model",
                     "proof-model",
-                    "--codex-config",
-                    f'model_providers.openai.base_url="http://127.0.0.1:{port}/v1"',
                     "--codex-no-fallback",
                     "--engine-timeout-seconds",
                     "20",
