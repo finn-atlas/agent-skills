@@ -118,26 +118,23 @@ def main() -> None:
         require(provider["requires_openai_auth"] is True, "account-auth requirement was not preserved")
 
         helper = ROOT / "skills" / "autoreview" / "scripts" / "autoreview"
-        helper_result = run(
-            [
-                sys.executable,
-                str(helper),
-                "--mode",
-                "branch",
-                "--base",
-                "HEAD~1",
-                "--codex-bin",
-                codex,
-                "--model",
-                "proof-model",
-                "--codex-no-fallback",
-                "--engine-timeout-seconds",
-                "20",
-                "--no-web-search",
-            ],
-            repo,
-            env,
-        )
+        helper_command = [
+            sys.executable,
+            str(helper),
+            "--mode",
+            "branch",
+            "--base",
+            "HEAD~1",
+            "--codex-bin",
+            codex,
+            "--model",
+            "proof-model",
+            "--codex-no-fallback",
+            "--engine-timeout-seconds",
+            "20",
+            "--no-web-search",
+        ]
+        helper_result = run(helper_command, repo, env)
         require(ProofHandler.requests, "shipped helper never reached the disposable provider")
         require(all(valid for _path, valid in ProofHandler.requests), "provider request did not use the synthetic key")
         require(
@@ -147,24 +144,19 @@ def main() -> None:
 
         missing_env = env.copy()
         missing_env.pop("OPENAI_API_KEY", None)
-        missing = run(
-            [
-                codex,
-                "--ask-for-approval",
-                "never",
-                "exec",
-                "--json",
-                "--ephemeral",
-                "-C",
-                str(repo),
-                "Reply with OK without using tools.",
-            ],
-            repo,
-            missing_env,
-        )
+        received_before_missing = len(ProofHandler.requests)
+        missing = run(helper_command, repo, missing_env)
         missing_text = "\n".join((missing.stdout, missing.stderr))
         missing_line = next((line.strip() for line in missing_text.splitlines() if ENV_KEY.lower() in line.lower()), "")
-        require(missing.returncode != 0 and missing_line, "native missing-provider-variable diagnostic was absent")
+        require(missing.returncode != 0 and missing_line, "helper missing-provider-variable diagnostic was absent")
+        require(
+            len(ProofHandler.requests) == received_before_missing,
+            "missing-provider-variable helper reached the endpoint",
+        )
+        require(
+            "login status reported no login" not in missing_text.lower(),
+            "helper replaced the provider diagnostic with subscription advice",
+        )
         require(SYNTHETIC_KEY not in missing_text, "synthetic key appeared in diagnostics")
 
         print(f"windows={sys.getwindowsversion().major}.{sys.getwindowsversion().minor}.{sys.getwindowsversion().build}")
@@ -174,7 +166,7 @@ def main() -> None:
         print("shipped_helper_endpoint_received=true")
         print("synthetic_authorization_valid=true")
         print(f"helper_exit_after_disposable_response={helper_result.returncode}")
-        print(f"native_missing_provider_variable={missing_line[:500]}")
+        print(f"helper_missing_provider_variable={missing_line[:500]}")
 
     server.shutdown()
     server.server_close()
