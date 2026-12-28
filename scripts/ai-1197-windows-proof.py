@@ -201,6 +201,8 @@ def main() -> None:
         rewrite_review_api = scratch / "rewrite-review-api"
         rewrite_openai_api = scratch / "rewrite-openai-api"
         exec_auth_trace = scratch / "exec-auth-sha256.jsonl"
+        guard_delete_probe = scratch / "guard-delete-probe"
+        guard_delete_result = scratch / "guard-delete-result"
         wrapper_script = scratch / "codex-proof-wrapper.py"
         wrapper_script.write_text(
             "\n".join((
@@ -219,6 +221,8 @@ def main() -> None:
                 f"rewrite_review_api = Path({json.dumps(str(rewrite_review_api))})",
                 f"rewrite_openai_api = Path({json.dumps(str(rewrite_openai_api))})",
                 f"exec_auth_trace = Path({json.dumps(str(exec_auth_trace))})",
+                f"guard_delete_probe = Path({json.dumps(str(guard_delete_probe))})",
+                f"guard_delete_result = Path({json.dumps(str(guard_delete_result))})",
                 f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
                 f"local_review_api = {json.dumps('model_providers.review_api.base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
                 f"local_openai_api = {json.dumps('openai_base_url=' + json.dumps(f'http://127.0.0.1:{port}/v1'))}",
@@ -231,6 +235,13 @@ def main() -> None:
                 "    auth_sha = hashlib.sha256(auth_path.read_bytes()).hexdigest() if auth_path.is_file() else None",
                 "    with exec_auth_trace.open('a', encoding='utf-8') as output:",
                 "        output.write(json.dumps(auth_sha) + '\\n')",
+                "    if guard_delete_probe.exists():",
+                "        try:",
+                "            auth_path.unlink()",
+                "        except OSError as exc:",
+                "            guard_delete_result.write_text(str(getattr(exc, 'winerror', None)), encoding='utf-8')",
+                "        else:",
+                "            guard_delete_result.write_text('deleted', encoding='utf-8')",
                 "if sys.argv[-2:] == ['login', 'status'] and force_login_success.exists():",
                 "    time.sleep(1)",
                 "    print('Logged in using ChatGPT')",
@@ -1609,8 +1620,8 @@ def main() -> None:
             "v0.12.0 managed-auto account changed",
         )
         require(
-            all(header == f"Bearer {SYNTHETIC_KEY}" for header in candidate_file_headers),
-            "candidate managed-auto account did not preserve native keyring selection",
+            all(header == expected_file_header for header in candidate_file_headers),
+            "candidate managed-auto account changed from v0.12.0",
         )
         require((file_home / "auth.json").read_bytes() == file_auth_before, "file account record changed")
         require(
@@ -1892,6 +1903,78 @@ def main() -> None:
             len(ProofHandler.requests) == managed_auto_status_requests,
             "managed-auto native status made an HTTP request",
         )
+        managed_auto_no_fallback_status_path = (
+            scratch / "candidate-managed-auto-no-fallback-status.json"
+        )
+        managed_auto_no_fallback_trace_before = len(
+            invocation_trace.read_text(encoding="utf-8").splitlines()
+        )
+        managed_auto_no_fallback_requests_before = len(ProofHandler.requests)
+        guard_delete_probe.write_text("enabled", encoding="utf-8")
+        try:
+            managed_auto_no_fallback = run(
+                [
+                    sys.executable,
+                    str(helper),
+                    "--mode",
+                    "branch",
+                    "--base",
+                    "HEAD~1",
+                    "--codex-bin",
+                    str(wrapper),
+                    "--model",
+                    "proof-model",
+                    "--codex-no-fallback",
+                    "--engine-timeout-seconds",
+                    "20",
+                    "--status-output",
+                    str(managed_auto_no_fallback_status_path),
+                    "--no-web-search",
+                ],
+                repo,
+                excluded_api_env,
+            )
+        finally:
+            guard_delete_probe.unlink(missing_ok=True)
+        require(
+            managed_auto_no_fallback.returncode != 0,
+            "managed-auto no-fallback review unexpectedly succeeded",
+        )
+        require(
+            managed_auto_no_fallback_status_path.is_file(),
+            "managed-auto no-fallback status was absent",
+        )
+        managed_auto_no_fallback_status = json.loads(
+            managed_auto_no_fallback_status_path.read_text(encoding="utf-8")
+        )
+        require(
+            managed_auto_no_fallback_status.get("reviewer_exit_code") is not None,
+            "managed-auto no-fallback reviewer did not launch",
+        )
+        managed_auto_no_fallback_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()[
+                managed_auto_no_fallback_trace_before:
+            ]
+        ]
+        require(
+            any("exec" in invocation for invocation in managed_auto_no_fallback_invocations),
+            "managed-auto no-fallback review missed codex exec",
+        )
+        require(
+            guard_delete_result.is_file()
+            and guard_delete_result.read_text(encoding="utf-8") in {"5", "32"},
+            "managed-auto no-fallback auth deletion was not denied",
+        )
+        require(
+            excluded_auth_path.is_file()
+            and excluded_auth_path.read_bytes() == excluded_auth_before,
+            "managed-auto no-fallback changed file authentication",
+        )
+        require(
+            len(ProofHandler.requests) == managed_auto_no_fallback_requests_before,
+            "managed-auto no-fallback made an HTTP request",
+        )
         rewrite_review_api.write_text("enabled", encoding="utf-8")
         try:
             policy_excluded_fallback_review(
@@ -1918,7 +2001,50 @@ def main() -> None:
         print("managed_auto_candidate_login_probe_count=0", flush=True)
         print("managed_auto_fallback_auth_bytes_unchanged=true", flush=True)
         print("managed_auto_windows_link_denied=true", flush=True)
+        print("managed_auto_no_fallback_auth_delete_denied=true", flush=True)
+        print("managed_auto_no_fallback_auth_bytes_unchanged=true", flush=True)
         requirements_path.unlink()
+        system_config_path.write_text(
+            'cli_auth_credentials_store = "file"\n'
+            'forced_login_method = "chatgpt"\n',
+            encoding="utf-8",
+        )
+        (excluded_api_home / "config.toml").write_text(
+            "\n".join(
+                line
+                for line in excluded_api_config.splitlines()
+                if not line.startswith("cli_auth_credentials_store")
+                and not line.startswith("forced_login_method")
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        system_default_auth_target = scratch / "system-default-auth-target.json"
+        excluded_auth_path.replace(system_default_auth_target)
+        excluded_auth_path.symlink_to(system_default_auth_target)
+        rewrite_review_api.write_text("enabled", encoding="utf-8")
+        try:
+            policy_excluded_fallback_review(
+                helper,
+                scratch / "candidate-system-file-default-status.json",
+                "candidate system file default fallback",
+                expect_fallback=True,
+                expected_login_status_count=0,
+            )
+        finally:
+            rewrite_review_api.unlink(missing_ok=True)
+        require(
+            excluded_auth_path.is_symlink()
+            and excluded_auth_path.resolve(strict=True)
+            == system_default_auth_target.resolve(strict=True),
+            "system file default changed the authentication symlink",
+        )
+        require(
+            system_default_auth_target.read_bytes() == excluded_auth_before,
+            "system file default changed authentication bytes",
+        )
+        print("system_file_default_fallback_before_native=true", flush=True)
+        print("system_file_default_auth_symlink_preserved=true", flush=True)
         system_config_path.write_text(
             "\n".join(
                 [
@@ -2033,7 +2159,7 @@ def main() -> None:
         print(f"release_file_reviewer_exit={release_file_status['reviewer_exit_code']}")
         print(f"candidate_file_reviewer_exit={candidate_file_status['reviewer_exit_code']}")
         print("managed_auto_release_file_account=true")
-        print("managed_auto_candidate_native_keyring_account=true")
+        print("managed_auto_candidate_file_account=true")
         print("current_requirements_override_legacy_store=true")
         print("managed_auto_file_record_preserved=true")
         print("managed_auto_keyring_record_preserved=true")
