@@ -73,7 +73,9 @@ def main() -> None:
     server_thread.start()
     port = server.server_address[1]
     legacy_path = Path("/etc/codex/managed_config.toml")
+    requirements_path = Path("/etc/codex/requirements.toml")
     require(not legacy_path.exists(), "hosted runner already has legacy managed config")
+    require(not requirements_path.exists(), "hosted runner already has managed requirements")
 
     try:
         installed = run(
@@ -82,12 +84,13 @@ def main() -> None:
             os.environ.copy(),
         )
         require(installed.returncode == 0, "legacy config directory could not be created")
-        legacy_config = "\n".join(
+        requirements_config = "\n".join(
             [
                 'model_provider = "gateway"',
+                'allowed_model_providers = ["gateway"]',
                 "",
                 "[model_providers.gateway]",
-                'name = "AI-1197 legacy provider"',
+                'name = "AI-1197 required provider"',
                 f'base_url = "http://127.0.0.1:{port}/v1"',
                 'env_key = "OPENAI_API_KEY"',
                 'wire_api = "responses"',
@@ -97,6 +100,7 @@ def main() -> None:
                 "",
             ]
         )
+        legacy_config = 'model_provider = "openai"\n'
         with tempfile.TemporaryDirectory(prefix="ai-1197-linux-proof-") as scratch_text:
             scratch = Path(scratch_text)
             codex_home = scratch / "empty-codex-home"
@@ -152,6 +156,16 @@ def main() -> None:
                 "account storage was not empty",
             )
             written = run(
+                ["sudo", "tee", str(requirements_path)],
+                ROOT,
+                os.environ.copy(),
+                input_text=requirements_config,
+            )
+            require(
+                written.returncode == 0 and requirements_path.is_file(),
+                "managed requirements were not written",
+            )
+            written = run(
                 ["sudo", "tee", str(legacy_path)],
                 ROOT,
                 os.environ.copy(),
@@ -159,7 +173,7 @@ def main() -> None:
             )
             require(
                 written.returncode == 0 and legacy_path.is_file(),
-                "legacy config was not written",
+                "legacy managed config was not written",
             )
 
             release_source = run(
@@ -202,7 +216,7 @@ def main() -> None:
                     repo,
                     env,
                 )
-                require(result.returncode != 0, "disposable legacy-provider review unexpectedly succeeded")
+                require(result.returncode != 0, "disposable required-provider review unexpectedly succeeded")
                 if not status_path.is_file():
                     diagnostic = "\n".join((result.stdout, result.stderr))[-4000:]
                     require(
@@ -213,12 +227,12 @@ def main() -> None:
                         "missing_status_diagnostic="
                         + diagnostic.replace(str(scratch), "<scratch>")
                     )
-                require(status_path.is_file(), "legacy-provider review status was absent")
+                require(status_path.is_file(), "required-provider review status was absent")
                 status = json.loads(status_path.read_text(encoding="utf-8"))
                 require(isinstance(status, dict), "legacy-provider review status was invalid")
                 require(
                     status.get("reviewer_exit_code") is not None,
-                    "legacy-provider reviewer did not launch",
+                    "required-provider reviewer did not launch",
                 )
                 require(SYNTHETIC_KEY not in result.stderr, "synthetic key appeared in diagnostics")
                 return status, result
@@ -233,8 +247,8 @@ def main() -> None:
                 scratch / "candidate-status.json",
             )
             requests = ProofHandler.requests[requests_before:]
-            require(len(requests) >= 2, "legacy-provider reviews did not reach the endpoint")
-            require(all(valid for _path, valid in requests), "legacy provider changed the synthetic key")
+            require(len(requests) >= 2, "required-provider reviews did not reach the endpoint")
+            require(all(valid for _path, valid in requests), "required provider changed the synthetic key")
 
             print(f"linux={platform.platform()}")
             print(f"codex={version.stdout.strip()}")
@@ -243,13 +257,24 @@ def main() -> None:
             print(f"candidate_reviewer_exit={candidate_status['reviewer_exit_code']}")
             print("empty_account_storage=true")
             print("codex_api_key_unset=true")
-            print("legacy_provider_endpoint_received=true")
+            print("required_provider_precedence=true")
+            print("legacy_openai_provider_ignored=true")
             for label, result in (("release", release_result), ("candidate", candidate_result)):
                 diagnostic = result.stderr[-4000:].replace(str(scratch), "<scratch>")
                 print(f"{label}_stderr=" + diagnostic)
     finally:
         server.shutdown()
         server.server_close()
+        if requirements_path.exists():
+            removed = run(
+                ["sudo", "rm", "--", str(requirements_path)],
+                ROOT,
+                os.environ.copy(),
+            )
+            require(
+                removed.returncode == 0 and not requirements_path.exists(),
+                "requirements cleanup failed",
+            )
         if legacy_path.exists():
             removed = run(
                 ["sudo", "rm", "--", str(legacy_path)],

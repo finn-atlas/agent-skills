@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import base64
 import http.server
 import json
 import os
@@ -11,22 +10,24 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
 SYNTHETIC_KEY = "synthetic-ai-1197-proof"
 SYNTHETIC_FILE_KEY = "synthetic-ai-1197-file-proof"
+SYNTHETIC_PAT = "synthetic-ai-1197-pat-proof"
 ENV_KEY = "OpenAI_Api_Key"
 RELEASE_COMMIT = "f81a09ec6fc064dbdd8e3fd0da4f95efd0578857"
 
 
 class ProofHandler(http.server.BaseHTTPRequestHandler):
     requests: list[tuple[str, bool]] = []
+    request_methods: list[str] = []
     authorization_headers: list[str | None] = []
 
     def do_POST(self) -> None:
+        self.request_methods.append("POST")
         length = int(self.headers.get("Content-Length", "0"))
         self.rfile.read(length)
         authorization = self.headers.get("Authorization")
@@ -38,6 +39,18 @@ class ProofHandler(http.server.BaseHTTPRequestHandler):
                 f"Bearer {SYNTHETIC_FILE_KEY}",
             },
         ))
+        body = b'{"error":{"message":"intentional disposable proof response"}}'
+        self.send_response(500)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self.request_methods.append("GET")
+        authorization = self.headers.get("Authorization")
+        self.authorization_headers.append(authorization)
+        self.requests.append((self.path, authorization == f"Bearer {SYNTHETIC_PAT}"))
         body = b'{"error":{"message":"intentional disposable proof response"}}'
         self.send_response(500)
         self.send_header("Content-Type", "application/json")
@@ -70,39 +83,6 @@ def run(
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
-
-
-def synthetic_chatgpt_auth() -> str:
-    def encoded(value: object) -> str:
-        return base64.urlsafe_b64encode(
-            json.dumps(value).encode("utf-8")
-        ).decode("ascii").rstrip("=")
-
-    claims = {
-        "exp": int(time.time()) + 3600,
-        "iat": int(time.time()),
-        "sub": "synthetic-ai-1197",
-        "email": "proof@invalid.example",
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "synthetic-ai-1197-account",
-            "chatgpt_plan_type": "team",
-        },
-    }
-    token = ".".join((
-        encoded({"alg": "RS256", "typ": "JWT"}),
-        encoded(claims),
-        base64.urlsafe_b64encode(b"synthetic-signature").decode("ascii").rstrip("="),
-    ))
-    return json.dumps({
-        "OPENAI_API_KEY": None,
-        "tokens": {
-            "id_token": token,
-            "access_token": token,
-            "refresh_token": "synthetic-refresh",
-            "account_id": "synthetic-ai-1197-account",
-        },
-        "last_refresh": "2026-12-28T00:00:00Z",
-    })
 
 
 def tree_snapshot(root: Path) -> tuple[list[str], dict[str, bytes]]:
@@ -182,15 +162,20 @@ def main() -> None:
         wrapper_script.write_text(
             "\n".join((
                 "import json",
+                "import os",
                 "from pathlib import Path",
                 "import subprocess",
                 "import sys",
                 f"codex = {json.dumps(codex)}",
                 f"trace = Path({json.dumps(str(invocation_trace))})",
+                f"authapi = {json.dumps(f'http://127.0.0.1:{port}')}",
                 "with trace.open('a', encoding='utf-8') as output:",
                 "    output.write(json.dumps(sys.argv[1:]) + '\\n')",
+                "environment = os.environ.copy()",
+                "if sys.argv[-2:] == ['login', 'status']:",
+                "    environment['CODEX_AUTHAPI_BASE_URL'] = authapi",
                 "result = subprocess.run([codex, *sys.argv[1:]], stdin=sys.stdin.buffer, "
-                "stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, check=False)",
+                "stdout=sys.stdout.buffer, stderr=sys.stderr.buffer, env=environment, check=False)",
                 "raise SystemExit(result.returncode)",
                 "",
             )),
@@ -224,28 +209,24 @@ def main() -> None:
             "signed-out candidate launched codex exec",
         )
 
-        interactive_home = scratch / "interactive-codex-home"
-        interactive_home.mkdir()
-        (interactive_home / "auth.json").write_text(
-            synthetic_chatgpt_auth(), encoding="utf-8",
+        pat_home = scratch / "pat-codex-home"
+        pat_home.mkdir()
+        (pat_home / "auth.json").write_text(json.dumps({
+            "auth_mode": "personalAccessToken",
+            "personal_access_token": SYNTHETIC_PAT,
+        }), encoding="utf-8")
+        (pat_home / "config.toml").write_text(
+            'cli_auth_credentials_store = "file"\n', encoding="utf-8",
         )
-        (interactive_home / "config.toml").write_text(
-            "\n".join((
-                f'chatgpt_base_url = "http://127.0.0.1:{port}/interactive-only"',
-                'cli_auth_credentials_store = "file"',
-                "",
-            )),
-            encoding="utf-8",
-        )
-        cache_marker = interactive_home / "cache" / "marker"
+        cache_marker = pat_home / "cache" / "marker"
         cache_marker.parent.mkdir()
         cache_marker.write_text("unchanged", encoding="utf-8")
-        interactive_env = signed_out_env.copy()
-        interactive_env["CODEX_HOME"] = str(interactive_home)
-        interactive_login = run([codex, "login", "status"], repo, interactive_env)
-        require(interactive_login.returncode == 0, "synthetic ChatGPT account was ineligible")
-        interactive_before = tree_snapshot(interactive_home)
-        requests_before_interactive = len(ProofHandler.requests)
+        pat_env = signed_out_env.copy()
+        pat_env["CODEX_HOME"] = str(pat_home)
+        pat_before = tree_snapshot(pat_home)
+        requests_before_pat = len(ProofHandler.requests)
+        methods_before_pat = len(ProofHandler.request_methods)
+        invocations_before_pat = len(signed_out_invocations)
         helper_module = runpy.run_path(str(helper))
 
         class StopAfterPreflight(Exception):
@@ -259,10 +240,10 @@ def main() -> None:
         old_environment = os.environ.copy()
         try:
             os.environ.clear()
-            os.environ.update(interactive_env)
+            os.environ.update(pat_env)
             sys.argv = [
                 str(helper), "--mode", "branch", "--base", "HEAD~1",
-                "--codex-bin", codex, "--model", "proof-model",
+                "--codex-bin", str(wrapper), "--model", "proof-model",
                 "--codex-no-fallback", "--engine-timeout-seconds", "20",
                 "--no-web-search",
             ]
@@ -272,16 +253,28 @@ def main() -> None:
             except StopAfterPreflight:
                 pass
             else:
-                raise RuntimeError("interactive proof did not reach the reviewer boundary")
+                raise RuntimeError("PAT proof did not reach the reviewer boundary")
         finally:
             sys.argv = old_argv
             os.environ.clear()
             os.environ.update(old_environment)
         require(
-            len(ProofHandler.requests) == requests_before_interactive,
-            "interactive endpoint received an authenticated preflight request",
+            len(ProofHandler.requests) == requests_before_pat,
+            "PAT endpoint received a credential-bearing preflight request",
         )
-        require(tree_snapshot(interactive_home) == interactive_before, "operator cache changed")
+        require(
+            len(ProofHandler.request_methods) == methods_before_pat,
+            "PAT preflight made an HTTP request",
+        )
+        pat_invocations = [
+            json.loads(line)
+            for line in invocation_trace.read_text(encoding="utf-8").splitlines()
+        ][invocations_before_pat:]
+        require(
+            not any(invocation[-2:] == ["login", "status"] for invocation in pat_invocations),
+            "PAT preflight invoked native login status",
+        )
+        require(tree_snapshot(pat_home) == pat_before, "PAT account or cache changed")
 
         requirements_path.write_text(
             "\n".join(
@@ -667,8 +660,9 @@ def main() -> None:
         print("signed_out_status=reviewer_unavailable")
         print("signed_out_reviewer_exit_null=true")
         print("signed_out_codex_exec_launches=0")
-        print("interactive_preflight_authenticated_requests=0")
-        print("interactive_operator_cache_unchanged=true")
+        print("pat_preflight_http_requests=0")
+        print("pat_login_status_invocations=0")
+        print("pat_account_and_cache_unchanged=true")
         print("empty_account_storage=true")
         print("managed_mixed_case_env_key=true")
         print("shipped_helper_endpoint_received=true")
