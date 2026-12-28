@@ -1120,6 +1120,7 @@ def main() -> None:
             "\n".join((
                 'model_provider = "review_api"',
                 'cli_auth_credentials_store = "file"',
+                'forced_login_method = "chatgpt"',
                 "",
                 "[model_providers.review_api]",
                 'name = "AI-1197 policy-ineligible API fallback"',
