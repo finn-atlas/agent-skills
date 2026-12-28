@@ -1825,7 +1825,15 @@ def main() -> None:
                 f"{scenario} made an HTTP request before codex exec",
             )
             headers = ProofHandler.authorization_headers[requests_before:]
-            require(headers, f"{scenario} did not reach the disposable endpoint")
+            redacted_diagnostic = diagnostic.replace(
+                SYNTHETIC_FILE_KEY, "<file-key>",
+            ).replace(SYNTHETIC_FALLBACK_KEY, "<fallback-key>")
+            require(
+                headers,
+                f"{scenario} did not reach the disposable endpoint; "
+                f"status={status!r}; invocations={invocations!r}; "
+                f"diagnostic={redacted_diagnostic[-4000:]!r}",
+            )
             require(
                 all(header == f"Bearer {SYNTHETIC_FALLBACK_KEY}" for header in headers),
                 f"{scenario} changed the fallback credential",
