@@ -29,7 +29,9 @@ jobs:
         run: npm install --global --ignore-scripts --no-audit --no-fund @openai/codex@0.164.0
       - name: Prove managed provider behavior
         shell: pwsh
-        run: python scripts/ai-1197-windows-proof.py
+        run: |
+          python scripts/ai-1197-windows-registry-proof.py
+          python scripts/ai-1197-windows-proof.py
   linux-required-provider-proof:
     runs-on: ubuntu-latest
     timeout-minutes: 10
