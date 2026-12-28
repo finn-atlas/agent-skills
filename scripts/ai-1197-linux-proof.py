@@ -421,6 +421,14 @@ def main() -> None:
                     symlink_env,
                 )
                 require(result.returncode != 0, "disposable symlink review unexpectedly succeeded")
+                if not status_path.is_file():
+                    diagnostic = (result.stdout + result.stderr)[-4000:]
+                    for secret in (SYNTHETIC_FILE_KEY, SYNTHETIC_FALLBACK_KEY):
+                        diagnostic = diagnostic.replace(secret, "<credential>")
+                    print(
+                        "symlink_missing_status_diagnostic="
+                        + diagnostic.replace(str(scratch), "<scratch>")
+                    )
                 require(status_path.is_file(), "symlink review status was absent")
                 status = json.loads(status_path.read_text(encoding="utf-8"))
                 require(status.get("reviewer_exit_code") is not None, "native reviewer did not launch")
