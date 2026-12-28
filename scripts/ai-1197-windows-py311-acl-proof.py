@@ -92,7 +92,10 @@ def main() -> None:
     )
     require(identity.returncode == 0 and identity.stdout.strip(), "user SID unavailable")
     user_sid = identity.stdout.strip()
-    system_root = Path(base_env["ProgramData"]) / "OpenAI" / "Codex"
+    program_data = base_env.get("ProgramData") or base_env.get("PROGRAMDATA")
+    if program_data is None:
+        program_data = str(Path(base_env["SystemDrive"]) / "ProgramData")
+    system_root = Path(program_data) / "OpenAI" / "Codex"
     system_config = system_root / "config.toml"
     system_requirements = system_root / "requirements.toml"
     require(not system_config.exists(), "hosted runner already has system Codex config")
